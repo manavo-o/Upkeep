@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Tray Section (Apple HIG Hierarchy)
-
 public enum TraySection: String, CaseIterable, Identifiable, Sendable {
     case general = "General"
     case updates = "Updates"
@@ -59,8 +57,6 @@ public enum TraySection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Tray View Model
-
 @MainActor
 @Observable
 public final class TrayViewModel {
@@ -86,7 +82,6 @@ public final class TrayViewModel {
             || UpdateManager.shared.isUpdatingHomebrew || BrewLogStore.shared.isRunning
     }
 
-    // Native Cleaner state
     public var cleanerScan: CleanerScanResult? {
         didSet { recomputeCleanSelectionMetrics() }
     }
@@ -100,7 +95,6 @@ public final class TrayViewModel {
     public var isCleaning: Bool = false
     public var cleanError: String?
 
-    // Cached selection metrics so SwiftUI body renders never run flatMap + ByteCountFormatter per hover.
     public private(set) var selectedCleanBytes: Int64 = 0
     public private(set) var hasSelectedAdminCleanItems: Bool = false
     public private(set) var formattedSelectedCleanSize: String = "Zero KB"
@@ -125,7 +119,6 @@ public final class TrayViewModel {
         formattedSelectedCleanSize = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    /// Releases large scan/app arrays when the Settings window closes to keep menu-bar idle RAM low.
     public func releaseTransientCaches() {
         if !isScanningClean && !isCleaning {
             cleanerScan = nil
@@ -144,7 +137,6 @@ public final class TrayViewModel {
         public var id: String { rawValue }
     }
 
-    // Mole Uninstaller state
     public var installedApps: [MoleInstalledApp] = [] {
         didSet { recomputeFilteredApps() }
     }
@@ -165,12 +157,10 @@ public final class TrayViewModel {
     public var uninstallStatus: String?
     public var uninstallError: String?
 
-    // Cleaning Mode quick options
     public var cleaningDuration: Int = 60
     public var cleaningDimScreen: Bool = true
     public var cleaningLockPointer: Bool = false
 
-    // Caffeinate quick mode option
     public var selectedAwakeMode: KeepAwakeMode = .displayAndSystem
 
     public init() {

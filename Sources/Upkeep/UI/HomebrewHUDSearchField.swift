@@ -1,7 +1,5 @@
 import AppKit
 
-/// Configure the editor before AppKit makes it first responder. Editing notifications
-/// arrive after activation, when text assistance services may already have connected.
 @MainActor
 final class HomebrewHUDSearchField: NSSearchField {
     override init(frame frameRect: NSRect) {

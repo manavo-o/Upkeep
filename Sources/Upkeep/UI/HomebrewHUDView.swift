@@ -1,7 +1,6 @@
 import AppKit
 import Observation
 
-/// Native HUD with reusable result cells during a presentation. Dismissal releases its view hierarchy.
 @MainActor
 final class HomebrewHUDView: NSView, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private struct Results: Equatable {
@@ -177,7 +176,6 @@ final class HomebrewHUDView: NSView, NSSearchFieldDelegate, NSTableViewDataSourc
             shortcut.stringValue = tab.shortcutLabel
             let row = NSView()
             BrewHUDControls.add(button, to: row)
-            // The whole row is the button. Draw the shortcut above it, within the same hit area.
             shortcut.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview(shortcut, positioned: .above, relativeTo: button)
             shortcut.setAccessibilityElement(false)
@@ -320,8 +318,6 @@ final class HomebrewHUDView: NSView, NSSearchFieldDelegate, NSTableViewDataSourc
         }
     }
 
-    // Re-arm the one-shot observation after the model writes finish. A pending observer can
-    // survive a hide/show, so keep at most one registration per part of the HUD.
     private func observeContent() {
         guard isPresented else { return }
         observesContent = true
@@ -515,13 +511,13 @@ final class HomebrewHUDView: NSView, NSSearchFieldDelegate, NSTableViewDataSourc
 
         guard modifiers.isEmpty, (search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
         switch event.keyCode {
-        case 125, 126: // Down and up arrows
+        case 125, 126:
             guard !model.isShowingCategoryMenu else { return false }
             model.moveSelection(delta: event.keyCode == 125 ? 1 : -1)
-        case 36, 76: // Return and keypad Enter
+        case 36, 76:
             guard window?.firstResponder === search.currentEditor() || window?.firstResponder === table else { return false }
             if !event.isARepeat { performPrimaryAction() }
-        case 53: // Escape
+        case 53:
             if model.activeTab != nil || !model.query.isEmpty {
                 replaceQuery("")
                 model.selectTab(nil)

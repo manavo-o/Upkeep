@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Borderless, non-activating floating NSPanel configured for macOS 27 Golden Gate Liquid Glass.
 @MainActor
 public final class LiquidGlassPanel: NSPanel {
     var hudShortcut: ((NSEvent) -> Bool)?
@@ -91,7 +90,6 @@ public final class LiquidGlassPanel: NSPanel {
     }
 }
 
-/// Applies native macOS 27 Golden Gate Liquid Glass with standard specular edge highlights.
 public struct UpkeepGlassSurface<S: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -172,9 +170,6 @@ public struct UpkeepGlassSurface<S: InsettableShape>: ViewModifier {
     }
 }
 
-/// Quiet grouped content surface for macOS 27 Control Center–style sections.
-/// Obeys Apple HIG's two-layer rule: Liquid Glass stays on the control/navigation layer,
-/// while content containers use clean, legible grouped fills with concentric continuous corners.
 public struct TrayTileSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme

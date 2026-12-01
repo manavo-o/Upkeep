@@ -1,7 +1,6 @@
 import AppKit
 import Observation
 
-/// Rebuilds commands on open and updates Caffeinate in place while the menu tracks.
 @MainActor
 public final class StatusMenuController: NSObject, NSMenuDelegate {
     private let coordinator: HUDCoordinator

@@ -39,8 +39,6 @@ pub(crate) fn is_fsevents_active() -> bool {
     FSEVENTS_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Looks up a cached APFS physical size when passive `FSEventStream` invalidation is active
-/// and the directory's `(dev, ino, mtime)` still matches.
 pub(crate) fn lookup(path: &Path) -> Option<u64> {
     if !is_fsevents_active() {
         return None;
@@ -59,7 +57,6 @@ pub(crate) fn lookup(path: &Path) -> Option<u64> {
     }
 }
 
-/// Stores a freshly computed APFS directory size in the cache when `FSEventStream` is active.
 pub(crate) fn store(path: &Path, size_bytes: u64) {
     if !is_fsevents_active() {
         return;
@@ -88,7 +85,6 @@ pub(crate) fn store(path: &Path, size_bytes: u64) {
     }
 }
 
-/// Invalidates any cached directory that is an ancestor or descendant of `changed_path`.
 pub(crate) fn invalidate_prefix(changed_path: &str) {
     let trimmed = changed_path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -98,7 +94,6 @@ pub(crate) fn invalidate_prefix(changed_path: &str) {
         let before = guard.by_dev_ino.len();
         guard.by_dev_ino.retain(|_, entry| {
             let p = entry.path.trim_end_matches('/');
-            // Evict if `p` is equal to, an ancestor of, or a descendant of `trimmed`.
             let p_is_ancestor = trimmed.len() >= p.len()
                 && trimmed.starts_with(p)
                 && (trimmed.len() == p.len() || trimmed.as_bytes()[p.len()] == b'/');
@@ -212,8 +207,6 @@ pub(crate) fn save_to_disk(cache_path: &Path) -> bool {
     fs::rename(&tmp, cache_path).is_ok()
 }
 
-// MARK: - C-ABI Exports
-
 #[no_mangle]
 pub extern "C" fn upkeep_size_cache_load(cache_path_utf8: *const c_char) -> u32 {
     let path = cstr_to_str(cache_path_utf8);
@@ -275,7 +268,6 @@ mod tests {
         assert_eq!(load_from_disk(&cache_file), 1);
         assert_eq!(lookup(&sub), Some(123_456));
 
-        // Modifying a nested file invalidates its cached ancestor directory
         let nested = sub.join("Contents/Info.plist");
         invalidate_prefix(nested.to_str().unwrap());
         assert_eq!(lookup(&sub), None);

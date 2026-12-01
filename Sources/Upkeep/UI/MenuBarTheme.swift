@@ -1,89 +1,58 @@
 import AppKit
 import SwiftUI
 
-/// Apple Human Interface Guidelines (HIG) theme definitions for macOS 27 Liquid Glass Menu Bar Tray.
-/// Follows Apple's two-layer architecture:
-/// - Control & Navigation Layer: Native Liquid Glass (`GlassEffectContainer`, `.glassEffect`, `.glass` buttons).
-/// - Content Layer: Quiet, legible grouped surfaces with concentric continuous corners and title-style headers.
 public enum MenuBarTheme {
 
-    // MARK: - Standardized Layout Metrics
-
     public enum Metrics {
-        /// Standard popover width for macOS 27 Control Center tray (380pt).
         public static let popoverWidth: CGFloat = 380
 
-        /// Unified outer content insets for the popover (16pt).
         public static let popoverPadding: CGFloat = 16
 
-        /// Inter-section vertical spacing between header, switcher, groups, and footer (12pt).
         public static let sectionSpacing: CGFloat = 12
 
-        /// Inner spacing between sibling cards or rows (10pt).
         public static let itemSpacing: CGFloat = 10
 
-        /// Standard inner padding for grouped sections and cards (12pt).
         public static let tilePadding: CGFloat = 12
 
-        /// Compact inner padding for smaller rows or nested sections (10pt).
         public static let compactTilePadding: CGFloat = 10
 
-        /// Micro padding for duration pills and toggle chips.
         public static let pillPaddingHorizontal: CGFloat = 8
         public static let pillPaddingVertical: CGFloat = 4
 
-        /// Standard continuous corner radius for grouped content containers (14pt).
         public static let tileCornerRadius: CGFloat = 14
 
-        /// Inner continuous corner radius for nested banners and rows (10pt).
         public static let innerCornerRadius: CGFloat = 10
 
-        /// Outer container continuous corner radius for segmented controls (18pt capsule-like).
         public static let segmentTrackCornerRadius: CGFloat = 18
 
-        /// Active pill continuous corner radius for segmented controls.
         public static let segmentPillCornerRadius: CGFloat = 14
 
-        /// Circular icon container dimension for standard rows (30pt).
         public static let iconContainerSize: CGFloat = 30
 
-        /// Circular icon container dimension for prominent rows (34pt).
         public static let largeIconContainerSize: CGFloat = 34
 
-        /// Fixed scroll height for candidate lists (Mole Clean, Uninstaller) preventing layout jumps (220pt).
         public static let standardScrollHeight: CGFloat = 220
     }
 
-    // MARK: - SF Pro Typography Tokens
-
     public enum Typography {
-        /// Popover header title: SF Pro 14pt Semibold.
         public static let popoverTitle = Font.system(size: 14, weight: .semibold)
 
-        /// Popover subtitle / version label: SF Pro 11pt Regular.
         public static let popoverSubtitle = Font.system(size: 11, weight: .regular)
 
-        /// Title-style section header (macOS 26/27 HIG): SF Pro 11.5pt Semibold.
         public static let sectionHeader = Font.system(size: 11.5, weight: .semibold)
 
-        /// Card / row title: SF Pro 13pt Semibold.
         public static let cardTitle = Font.system(size: 13, weight: .semibold)
 
-        /// Card subtitle / metadata: SF Pro 11pt Regular.
         public static let cardSubtitle = Font.system(size: 11, weight: .regular)
 
-        /// Wide tile header title: SF Pro 13pt Semibold.
         public static let wideTileTitle = Font.system(size: 13, weight: .semibold)
 
-        /// Wide tile subtitle: SF Pro 11pt Regular.
         public static let wideTileSubtitle = Font.system(size: 11, weight: .regular)
 
-        /// Segmented tab picker label: SF Pro 12pt (Semibold when active, Medium when inactive).
         public static func segmentLabel(isSelected: Bool) -> Font {
             .system(size: 12, weight: isSelected ? .semibold : .medium)
         }
 
-        /// Duration and mode pill label: SF Pro 10.5pt (Semibold when active, Medium when inactive).
         public static func pillLabel(isSelected: Bool, isMonospaced: Bool = false) -> Font {
             if isMonospaced {
                 return .system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded).monospacedDigit()
@@ -91,32 +60,22 @@ public enum MenuBarTheme {
             return .system(size: 10.5, weight: isSelected ? .semibold : .medium)
         }
 
-        /// Live timer and countdown badge: SF Rounded 11pt Medium with monospaced digits.
         public static let timerBadge = Font.system(size: 11, weight: .medium, design: .rounded).monospacedDigit()
 
-        /// Prominent countdown timer: SF Rounded 12pt Semibold with monospaced digits.
         public static let prominentTimer = Font.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit()
 
-        /// Search field text: SF Pro 12.5pt Regular.
         public static let searchField = Font.system(size: 12.5, weight: .regular)
 
-        /// Candidate / list row primary title: SF Pro 12pt Medium.
         public static let rowTitle = Font.system(size: 12, weight: .medium)
 
-        /// Candidate / list row secondary metadata (size, path): SF Pro 10.5pt Regular.
         public static let rowDetail = Font.system(size: 10.5, weight: .regular)
 
-        /// Category header row: SF Pro 11.5pt Semibold.
         public static let categoryHeader = Font.system(size: 11.5, weight: .semibold)
 
-        /// Destructive confirmation banner title: SF Pro 11.5pt Medium.
         public static let confirmationTitle = Font.system(size: 11.5, weight: .medium)
 
-        /// Footer status chip and quit button text: SF Pro 10.5pt Medium.
         public static let footerText = Font.system(size: 10.5, weight: .medium)
     }
-
-    // MARK: - Semantic Color Tokens & Contrast Resolvers
 
     public enum Colors {
         public static let caffeinate = Color.orange
@@ -182,11 +141,6 @@ public enum MenuBarTheme {
     }
 }
 
-// MARK: - Native Liquid Glass Segmented Picker Component
-
-/// macOS 27 Liquid Glass Segmented Picker for the top Navigation / Control Layer.
-/// Uses `GlassEffectContainer` + `.glassEffect(.regular, in: Capsule())` on macOS 26+
-/// so the active pill refracts and morphs smoothly, with clean high-contrast labels.
 public struct MenuBarSegmentedPicker<Item: Identifiable & Hashable>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -361,9 +315,6 @@ public extension MenuBarSegmentedPicker where Item: CaseIterable {
     }
 }
 
-// MARK: - Reusable Liquid Glass Pill Button Component
-
-/// Interactive Liquid Glass capsule pill for transient options (duration, mode, toggles).
 public struct MenuBarPillButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
@@ -455,9 +406,6 @@ public struct MenuBarPillButton: View {
     }
 }
 
-// MARK: - Destructive Confirmation Bar Component
-
-/// HIG-compliant destructive confirmation bar (e.g. "Delete 4.5GB?" or "Move app to Trash?").
 public struct MenuBarDestructiveConfirmBar: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
@@ -518,9 +466,6 @@ public struct MenuBarDestructiveConfirmBar: View {
     }
 }
 
-// MARK: - Native Liquid Glass Search Field Component
-
-/// Native Apple-style search capsule with magnifying glass, clear button, and Escape dismissal.
 public struct MenuBarSearchField: View {
     @Environment(\.colorScheme) private var colorScheme
     @Binding var text: String
@@ -596,9 +541,6 @@ public struct MenuBarSearchField: View {
     }
 }
 
-// MARK: - Status Indicator Component
-
-/// Quiet, non-intrusive status indicator for the footer bar (no fake button chrome unless clickable).
 public struct MenuBarStatusBadge: View {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -680,8 +622,6 @@ public struct MenuBarStatusBadge: View {
     }
 }
 
-// MARK: - Standard Popover Container Modifier
-
 public struct MenuBarPopoverContainer: ViewModifier {
     public func body(content: Content) -> some View {
         content
@@ -691,7 +631,6 @@ public struct MenuBarPopoverContainer: ViewModifier {
 }
 
 public extension View {
-    /// Applies the standard 380pt width and 16pt unified insets for the menu bar tray.
     func menuBarPopoverContainer() -> some View {
         modifier(MenuBarPopoverContainer())
     }

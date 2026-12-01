@@ -24,8 +24,6 @@ extern "C" {
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
 }
 
-// MARK: - Data Structures
-
 #[derive(Debug, Clone, Serialize)]
 pub struct CleanerItem {
     pub id: String,
@@ -98,7 +96,6 @@ struct ScanTarget {
     known_file_size: Option<u64>,
 }
 
-/// Fast O(segments) + O(log N) boundary-aware bundle ID index.
 struct BundleIdIndex {
     exact: HashSet<String>,
     sorted: Vec<String>,
@@ -119,14 +116,12 @@ impl BundleIdIndex {
         if self.exact.contains(candidate_lower) {
             return true;
         }
-        // Check whether any dot-boundary prefix of `candidate_lower` is in `exact`
         let bytes = candidate_lower.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'.' && self.exact.contains(&candidate_lower[..i]) {
                 return true;
             }
         }
-        // Check whether any installed bundle ID starts with `candidate_lower.` via binary search
         let idx = self.sorted.partition_point(|id| id.as_str() < candidate_lower);
         if let Some(next_id) = self.sorted.get(idx) {
             let nb = next_id.as_bytes();
@@ -158,7 +153,6 @@ const CATEGORY_ORDER: &[(&str, &str)] = &[
     ("user_trash", "Trash"),
 ];
 
-/// Relative paths under `$HOME` whose children should be emptied while preserving the folder itself.
 const PRESERVE_PARENT_REL_PATHS: &[&str] = &[
     "/library/developer/xcode/deriveddata",
     "/library/developer/xcode/archives",
@@ -255,7 +249,6 @@ const PRESERVE_PARENT_REL_PATHS: &[&str] = &[
     "/.trash",
 ];
 
-/// Explicit Apple user caches that are safe to empty (children only; parent preserved).
 const SAFE_APPLE_CACHE_REL_PATHS: &[&str] = &[
     "/library/caches/com.apple.dt.xcode",
     "/library/caches/com.apple.dt.xctest",
@@ -276,7 +269,6 @@ const SAFE_APPLE_CACHE_REL_PATHS: &[&str] = &[
     "/library/caches/geoservices",
 ];
 
-/// Exact disposable Electron/Chromium cache leaves under `~/Library/Application Support/<App>/`.
 const ELECTRON_CACHE_LEAVES: &[(&str, &str)] = &[
     ("Cache", "Cache"),
     ("Code Cache", "Code Cache"),
@@ -289,7 +281,6 @@ const ELECTRON_CACHE_LEAVES: &[(&str, &str)] = &[
     ("Crashpad/completed", "Crash Reports"),
 ];
 
-/// Maps `~/Library/Application Support/<folder>` names (lowercased) to their app bundle IDs for live-app detection.
 const APP_SUPPORT_BUNDLE_ALIASES: &[(&str, &str)] = &[
     ("code", "com.microsoft.vscode"),
     ("code - insiders", "com.microsoft.vscodeinsiders"),
@@ -368,7 +359,6 @@ const PROTECTED_CONTAINER_PREFIXES: &[&str] = &[
 const INSTALLER_EXTENSIONS: &[&str] = &["dmg", "pkg", "mpkg", "iso", "xip"];
 const INCOMPLETE_DOWNLOAD_EXTENSIONS: &[&str] = &["crdownload", "download", "part"];
 
-/// Default project roots scanned for rebuildable build artifacts (`mo purge` parity).
 const DEFAULT_PROJECT_ROOTS: &[&str] = &[
     "Projects",
     "projects",
@@ -383,7 +373,6 @@ const DEFAULT_PROJECT_ROOTS: &[&str] = &[
     ".t3/worktrees",
 ];
 
-/// Rebuildable project artifact directories and their required sibling project marker files.
 const PROJECT_ARTIFACT_RULES: &[(&str, &[&str])] = &[
     ("node_modules", &["package.json"]),
     (".next", &["package.json", "next.config.js", "next.config.mjs", "next.config.ts"]),
@@ -415,8 +404,6 @@ fn format_display_path(path_str: &str, home: &str) -> String {
     }
     path_str.to_string()
 }
-
-// MARK: - Live Running-App & Installed-App Detection
 
 #[cfg(target_os = "macos")]
 fn collect_running_apps() -> RunningApps {
@@ -532,8 +519,6 @@ impl RunningApps {
     }
 }
 
-/// Checks Chromium/Electron `SingletonLock` symlink (`<hostname>-<pid>`) to detect live apps
-/// even when their Application Support folder name does not match their `.app` name (Mole `8abe329d`).
 fn has_live_singleton_lock(app_dir: &Path) -> bool {
     let Ok(target) = fs::read_link(app_dir.join("SingletonLock")) else {
         return false;
@@ -551,9 +536,6 @@ fn has_live_singleton_lock(app_dir: &Path) -> bool {
     unsafe { kill(pid, 0) == 0 }
 }
 
-/// Deep staleness check (Mole 2026-11-09 parity): verifies both the directory's own mtime and
-/// direct children (bounded to 64 entries) are older than `cutoff`.
-/// Uses a single `getattrlistbulk(ATTR_CMN_MODTIME)` syscall on macOS instead of up to 64 `lstat`s.
 fn is_dir_stale_deep(path: &Path, cutoff: SystemTime) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -588,7 +570,6 @@ fn is_dir_stale_deep(path: &Path, cutoff: SystemTime) -> bool {
 
 fn collect_installed_bundle_ids(home_path: &Path) -> BundleIdIndex {
     let mut app_paths: Vec<PathBuf> = Vec::new();
-    // Note: /Applications/Setapp is already discovered by the 1-level subfolder scan of /Applications.
     let app_roots = [
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
@@ -684,8 +665,6 @@ fn is_reverse_dns_bundle_id(name: &str) -> bool {
     })
 }
 
-// MARK: - Project Artifact Discovery (`mo purge` parity, parallel, bounded & safe)
-
 fn scan_project_artifacts(
     home_path: &Path,
     started: Instant,
@@ -706,7 +685,6 @@ fn scan_project_artifacts(
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        // Deduplicate case-insensitive macOS APFS roots (e.g. ~/Projects vs ~/projects)
         if visited_roots.insert((meta.dev(), meta.ino())) {
             unique_roots.push(root_path);
         }
@@ -751,7 +729,6 @@ fn walk_project_dir(
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     let mut sibling_names: HashSet<String> = HashSet::new();
 
-    // Use d_type via entry.file_type() (zero extra lstat syscalls per file/dir).
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -776,7 +753,6 @@ fn walk_project_dir(
         }
         if let Some((_, markers)) = PROJECT_ARTIFACT_RULES.iter().find(|(art, _)| *art == name) {
             let has_marker = markers.iter().any(|m| sibling_names.contains(*m));
-            // Never delete a directory that contains a nested .git repository
             if has_marker && !sub_path.join(".git").exists() {
                 let mtime_opt = fs::symlink_metadata(&sub_path).ok().and_then(|m| m.modified().ok());
                 let is_recent = mtime_opt.map_or(true, |mtime| mtime > recent_cutoff);
@@ -785,7 +761,6 @@ fn walk_project_dir(
                     .and_then(|n| n.to_str())
                     .unwrap_or("project");
                 out.push((format!("{}/{}", project_label, name), sub_path, is_recent));
-                // Do not recurse inside matched artifact (avoids nested node_modules over-deletion)
                 continue;
             }
         }
@@ -796,8 +771,6 @@ fn walk_project_dir(
         walk_project_dir(&sub_path, depth + 1, recent_cutoff, started, budget, out);
     }
 }
-
-// MARK: - Path Protection & Validation
 
 fn is_cleaner_protected_rel(rel_lower: &str) -> bool {
     const PROTECTED_PREFIXES: &[&str] = &[
@@ -853,7 +826,6 @@ fn is_cleaner_protected_rel(rel_lower: &str) -> bool {
         }
     }
     if let Some(container_entry) = rel_lower.strip_prefix("/library/containers/") {
-        // Allow Mail Downloads cached attachment copies only
         if rel_lower.starts_with("/library/containers/com.apple.mail/data/library/mail downloads/")
         {
             return false;
@@ -867,7 +839,6 @@ fn is_cleaner_protected_rel(rel_lower: &str) -> bool {
     false
 }
 
-/// Checks that no directory component strictly between `base` and `target` is a symlink.
 fn has_symlinked_ancestor(path: &Path, base: &Path) -> bool {
     let mut current = path.parent();
     while let Some(dir) = current {
@@ -918,8 +889,6 @@ impl CleanRoots {
     }
 }
 
-/// Validates that a path is strictly safe to delete under `$HOME` or `$TMPDIR`.
-/// Returns `Ok(preserve_parent_dir)` or `Err(reason)`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_clean_target(
     path: &Path,
@@ -1230,7 +1199,6 @@ mod fast_unlink {
         }
     }
 
-    /// Parallel `openat` + `getattrlistbulk` + `unlinkat` directory remover for APFS.
     pub(super) fn remove_dir_all_fast_parallel(path: &Path) -> Result<(), String> {
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             return std::fs::remove_dir_all(path).map_err(|e| e.to_string());
@@ -1245,7 +1213,6 @@ mod fast_unlink {
             return std::fs::remove_dir_all(path).map_err(|e| e.to_string());
         }
 
-        // Fan out top-level subdirectories across `worker_pool()` when >= 4 subdirs exist.
         let mut buf = vec![0u8; 64 * 1024];
         let mut attrlist = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT,
@@ -1392,7 +1359,6 @@ mod fast_unlink {
             }
         }
 
-        // Final rmdir (or fallback remove_dir_all if depth > 16 left anything nested)
         if let Err(_) = std::fs::remove_dir(path) {
             std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
         }
@@ -1456,7 +1422,6 @@ fn clean_single_target(
             }
             err
         };
-        // Fast path: when every child removed cleanly, skip the second directory size walk
         let Some(err) = first_err else {
             return Ok(size);
         };
@@ -1471,8 +1436,6 @@ fn clean_single_target(
         Ok(size)
     }
 }
-
-// MARK: - Comprehensive Safe Dry-Run Scanner (Full Mole Parity)
 
 pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
     let started = Instant::now();
@@ -1489,7 +1452,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
 
     let home_path = PathBuf::from(&home);
 
-    // Collect running apps, installed bundle IDs, and project artifacts on bounded worker pool
     let ((running_apps, installed_bundle_ids), project_artifacts) = worker_pool().install(|| {
         rayon::join(
             || {
@@ -1547,7 +1509,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         });
     };
 
-    // 1. Developer Tools, Package Managers & AI/ML Caches
     let dev_specs: &[(&str, &str, bool, Option<&str>)] = &[
         ("Xcode DerivedData", "Library/Developer/Xcode/DerivedData", true, None),
         ("Xcode Caches", "Library/Caches/com.apple.dt.Xcode", true, None),
@@ -1686,8 +1647,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         );
     }
 
-    // 1b. Shut-down iOS Simulator per-device caches, logs & tmp (Mole V1.66.0 `d438a87c` parity)
-    // Only touches simulators with `state == 1` (Shutdown) while Simulator.app is not running.
     if !running_apps.is_bundle_running("com.apple.iphonesimulator") {
         let sim_devices_dir = home_path.join("Library/Developer/CoreSimulator/Devices");
         if let Ok(entries) = fs::read_dir(&sim_devices_dir) {
@@ -1733,7 +1692,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 2. Browser Caches (Caches ONLY — never profiles, cookies, bookmarks, or sessions)
     let browser_specs: &[(&str, &str, &str)] = &[
         ("Google Chrome Cache", "Library/Caches/Google/Chrome", "com.google.chrome"),
         ("Brave Cache", "Library/Caches/BraveSoftware", "com.brave.browser"),
@@ -1761,7 +1719,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         );
     }
 
-    // 2b. Browser code-signing update clones (Mole V1.62–V1.65 parity: Chrome, Brave, Edge, Helium)
     let mut clone_scan_dirs = vec![home_path.join("Library/Caches")];
     if let Ok(tmpdir) = std::env::var("TMPDIR") {
         clone_scan_dirs.push(PathBuf::from(tmpdir));
@@ -1805,7 +1762,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 3. Electron, Chromium, Vesktop, T3 Code & Adobe App Internal Caches
     let app_support_dir = home_path.join("Library/Application Support");
     if let Ok(entries) = fs::read_dir(&app_support_dir) {
         for entry in entries.flatten() {
@@ -1842,7 +1798,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
                     false,
                 );
             }
-            // Vesktop sessionData caches (Mole V1.66.0 parity)
             if app_lower == "vesktop" {
                 for &(sub_rel, sub_label) in &[
                     ("sessionData/Cache", "Session Cache"),
@@ -1864,7 +1819,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
                     );
                 }
             }
-            // T3 Code preview partition caches (Mole 2026-11-06 parity)
             if app_lower == "t3code-v2" || app_lower == "t3 code (alpha)" {
                 let partitions_dir = app_dir.join("Partitions");
                 if let Ok(parts) = fs::read_dir(&partitions_dir) {
@@ -1894,7 +1848,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // Adobe Media Cache (preserve parent folder)
     for &(label, rel) in &[
         ("Adobe Media Cache Files", "Library/Application Support/Adobe/Common/Media Cache Files"),
         ("Adobe Media Cache", "Library/Application Support/Adobe/Common/Media Cache"),
@@ -1920,7 +1873,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         .checked_sub(Duration::from_secs(7 * 24 * 3600))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    // 4. User App Caches (~/Library/Caches/*) + Orphaned Cache Detection
     let caches_dir = home_path.join("Library/Caches");
     if let Ok(entries) = fs::read_dir(&caches_dir) {
         for entry in entries.flatten() {
@@ -2020,7 +1972,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 4b. Sandboxed App Container Caches (~/Library/Containers/<bundle_id>/Data/Library/Caches)
     let containers_dir = home_path.join("Library/Containers");
     if let Ok(entries) = fs::read_dir(&containers_dir) {
         for entry in entries.flatten() {
@@ -2054,7 +2005,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 5. macOS & Apple User Caches (Mole `user.sh` parity — safe caches only, never Mail data or Messages attachments)
     let macos_cache_specs: &[(&str, &str, bool, Option<&str>)] = &[
         ("QuickLook Thumbnails", "Library/Caches/com.apple.QuickLook.thumbnailcache", true, None),
         ("QuickLook Cache", "Library/Caches/qlmanage", true, None),
@@ -2098,7 +2048,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         );
     }
 
-    // Mail Downloads cached attachment copies (>30d old — never touches ~/Library/Mail messages)
     for mail_dl in [
         home_path.join("Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
         home_path.join("Library/Mail Downloads"),
@@ -2129,7 +2078,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 6. Project Build Artifacts (`mo purge` parity — held back by default)
     for (label, art_path, is_recent) in project_artifacts {
         push_target(
             "project_artifacts",
@@ -2146,7 +2094,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         );
     }
 
-    // 7. Logs & Diagnostics (+ Orphaned App Logs & Orphaned HTTPStorages / WebKit)
     let logs_dir = home_path.join("Library/Logs");
     if let Ok(entries) = fs::read_dir(&logs_dir) {
         for entry in entries.flatten() {
@@ -2253,7 +2200,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 8. Saved Application State (+ Orphaned Saved State), Incomplete Downloads & Stale Temp Files (>24h)
     let saved_state_dir = home_path.join("Library/Saved Application State");
     if let Ok(entries) = fs::read_dir(&saved_state_dir) {
         for entry in entries.flatten() {
@@ -2339,7 +2285,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 9. Incomplete Downloads (>24h) & Old Installers (.dmg/.pkg/.mpkg/.iso/.xip >24h) in Downloads & Desktop
     for (dir_label, scan_dir) in [
         ("Downloads", home_path.join("Downloads")),
         ("Desktop", home_path.join("Desktop")),
@@ -2391,7 +2336,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 10. System Caches, Logs & Orphaned System Services (Mole `system.sh` + `apps.sh` parity, requires Admin)
     let system_dir_targets: &[(&str, &str)] = &[
         ("CoreSimulator dyld Caches", "/Library/Developer/CoreSimulator/Caches/dyld"),
         ("System Diagnostic Reports", "/Library/Logs/DiagnosticReports"),
@@ -2415,7 +2359,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // Stale files (>7d) in /private/var/log (*.log, *.gz, *.asl), /private/tmp, /private/var/tmp, /Library/Caches (*.cache, *.tmp, *.log)
     for (label, dir_str, allowed_exts) in [
         ("System Log", "/private/var/log", &["log", "gz", "asl"][..]),
         ("System Cache File", "/Library/Caches", &["cache", "tmp", "log"][..]),
@@ -2457,7 +2400,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // Power logs (/private/var/db/powerlog) — strictly skipping live Current* databases & -wal/-shm companions
     if let Ok(entries) = fs::read_dir("/private/var/db/powerlog") {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -2490,7 +2432,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // Orphaned system LaunchDaemons / LaunchAgents (non-Apple, readable plist whose absolute Program binary no longer exists)
     for sys_launch_dir in ["/Library/LaunchDaemons", "/Library/LaunchAgents"] {
         if let Ok(entries) = fs::read_dir(sys_launch_dir) {
             for entry in entries.flatten() {
@@ -2501,7 +2442,7 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
                     continue;
                 }
                 let Ok(bytes) = fs::read(&p) else {
-                    continue; // fail closed on unreadable/root-only plists
+                    continue;
                 };
                 let program: Option<String> = if !bytes.starts_with(b"bplist00") {
                     extract_xml_plist_string(&bytes, b"<key>Program</key>")
@@ -2540,7 +2481,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         }
     }
 
-    // 11. User Trash (optional, unchecked by default)
     push_target(
         "user_trash",
         "Trash",
@@ -2551,7 +2491,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
         false,
     );
 
-    // Parallel APFS sizing via bounded worker pool + scoped BulkScratch (zero nested Rayon)
     let scored: Vec<(&'static str, CleanerItem)> = worker_pool().install(|| {
         targets
             .into_par_iter()
@@ -2634,8 +2573,6 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
     }
 }
 
-// MARK: - Safe Parallel Cleaner Execution
-
 pub(crate) fn clean_paths_internal(
     paths: Vec<String>,
     dry_run: bool,
@@ -2693,8 +2630,6 @@ pub(crate) fn clean_paths_internal(
     }
 }
 
-// MARK: - C-ABI Exports
-
 #[no_mangle]
 pub extern "C" fn upkeep_scan_cleaner_json() -> *mut c_char {
     let payload = scan_cleaner_internal();
@@ -2705,7 +2640,6 @@ pub extern "C" fn upkeep_scan_cleaner_json() -> *mut c_char {
     )
 }
 
-/// Zero-JSON packed binary FFI for Cleaner dry-run scan.
 #[no_mangle]
 pub extern "C" fn upkeep_scan_cleaner_bin() -> UpkeepBinaryBuffer {
     let payload = scan_cleaner_internal();

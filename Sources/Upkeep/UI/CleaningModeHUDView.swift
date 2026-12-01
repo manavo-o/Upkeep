@@ -14,7 +14,6 @@ public struct CleaningModeHUDView: View {
 
     public var body: some View {
         VStack(spacing: 12) {
-            // Top Liquid Glass status pill with continuous circular countdown & hold-to-unlock ring
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
@@ -64,7 +63,6 @@ public struct CleaningModeHUDView: View {
             .frame(width: 460, height: 64)
             .upkeepGlass(in: Capsule())
 
-            // Detached unlock hint tray (20pt Golden Gate radius)
             HStack(spacing: 10) {
                 Image(systemName: "lock.shield")
                     .font(.system(size: 13.5))

@@ -44,10 +44,6 @@ enum UpkeepStatusIcon {
     }
 }
 
-// MARK: - Upkeep App Icon (Loaded from Apple Icon Composer export)
-
-/// Displays Upkeep's Liquid Glass app icon exported from Apple Icon Composer,
-/// falling back cleanly to a matching SwiftUI vector mark during headless test runs.
 public struct UpkeepAppIconView: View {
     public var size: CGFloat = 34
 

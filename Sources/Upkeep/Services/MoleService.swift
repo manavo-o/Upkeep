@@ -1,8 +1,6 @@
 import AppKit
 import Foundation
 
-// MARK: - Native Cleaner Models
-
 public struct CleanerItem: Identifiable, Sendable, Hashable {
     public let id: String
     public let category: String
@@ -167,8 +165,6 @@ public struct MoleCleanSummary: Sendable, Equatable {
     }
 }
 
-// MARK: - Uninstaller Models (Pre-Formatted Sizes)
-
 public struct MoleInstalledApp: Identifiable, Codable, Sendable, Hashable {
     public var id: String { path }
     public let name: String
@@ -295,8 +291,6 @@ public struct UninstallInspection: Sendable, Equatable {
     }
 }
 
-// MARK: - Native Cleaner & Uninstaller Service
-
 public typealias CleanerService = MoleService
 
 public actor MoleService {
@@ -315,13 +309,10 @@ public actor MoleService {
         UpkeepEngine.parseMoleCleanOutput(raw, isDryRun: isDryRun)
     }
 
-    /// Runs the native Rust parallel APFS dry-run scanner across caches, developer tools, logs, and temp files.
     public func scanCleanerNative() async -> CleanerScanResult {
         await UpkeepEngine.scanCleanerNative()
     }
 
-    /// Executes safe parallel cleanup of the selected user paths via Rust and optional allowlisted
-    /// system paths via a single native macOS administrator authorization prompt.
     public func executeNativeClean(
         paths: [String],
         adminPaths: [String] = [],
@@ -528,7 +519,6 @@ public actor MoleService {
         lastAppFetch = nil
     }
 
-    /// Moves an application (and optionally its discovered leftovers) to Trash natively without external CLIs.
     public func uninstallApp(_ app: MoleInstalledApp, withData: Bool = false, dryRun: Bool = false) async throws -> String {
         let appURL = URL(fileURLWithPath: app.path)
         let fm = FileManager.default
@@ -586,8 +576,6 @@ public actor MoleService {
         return "Moved \(app.name) to Trash"
     }
 
-    /// Inspects an installed app before removal: discovers exact `~/Library` leftover files with sizes
-    /// and cross-checks Homebrew's Caskroom in parallel using Rust, `getattrlistbulk`, and Rayon.
     public func inspectAppForUninstall(_ app: MoleInstalledApp) async -> UninstallInspection {
         if let rustInspection = await UpkeepEngine.inspectAppForUninstallRust(app: app) {
             return rustInspection
@@ -665,8 +653,6 @@ public actor MoleService {
     private static let lsregisterPath =
         "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-    /// Removes an app with explicit user-reviewed leftover paths (including optional allowlisted
-    /// system leftovers via a single native admin prompt) and optional Homebrew cask uninstallation.
     public func uninstallReviewedApp(
         _ app: MoleInstalledApp,
         selectedLeftoverPaths: Set<String>,
@@ -689,7 +675,6 @@ public actor MoleService {
         }
         let userLeftovers = selectedLeftoverPaths.subtracting(systemLeftovers)
 
-        // Unload any selected user LaunchAgents cleanly via launchctl bootout before trashing
         let uid = getuid()
         for path in userLeftovers
         where path.contains("/Library/LaunchAgents/") && path.hasSuffix(".plist") && fm.fileExists(atPath: path) {
@@ -718,7 +703,6 @@ public actor MoleService {
             }
         }
 
-        // Unregister only the removed app bundle from LaunchServices (never rebuild the whole domain)
         if fm.isExecutableFile(atPath: Self.lsregisterPath) {
             _ = try? await CLIExecutor.run(binary: Self.lsregisterPath, arguments: ["-u", app.path])
         }

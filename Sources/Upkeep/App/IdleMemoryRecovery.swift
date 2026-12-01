@@ -2,8 +2,6 @@ import AppKit
 import Darwin
 import Observation
 
-/// Retires process-lifetime UI caches once the app is idle. A replacement acquires
-/// any active power assertion before the old process is allowed to terminate.
 @MainActor
 @Observable
 public final class IdleMemoryRecovery: NSObject {
@@ -118,7 +116,6 @@ public final class IdleMemoryRecovery: NSObject {
         }
     }
 
-    /// Called by the app entry point, including in the replacement process.
     public func start() {
         enabled = true
         guard let rawToken = ProcessInfo.processInfo.environment[Self.handoffKey],
@@ -130,7 +127,6 @@ public final class IdleMemoryRecovery: NSObject {
         guard let data = try? Data(contentsOf: file),
               let session = try? JSONDecoder().decode(Session.self, from: data),
               session.parentPID == getppid() else {
-            // An invalid handoff must not create a second visible app instance.
             Foundation.exit(1)
         }
         restoredSession = session
@@ -139,7 +135,6 @@ public final class IdleMemoryRecovery: NSObject {
         session.restore()
     }
 
-    /// Keep the new status item hidden until the old process has exited.
     public func finishRestoration() async {
         guard let session = restoredSession, let token = handoffToken else { return }
         let directory = Self.directory(for: token)
@@ -165,7 +160,6 @@ public final class IdleMemoryRecovery: NSObject {
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        // The original process still owns the session if the handoff did not commit.
         try? FileManager.default.removeItem(at: directory)
         NSApp.terminate(nil)
     }
@@ -279,7 +273,6 @@ public final class IdleMemoryRecovery: NSObject {
                     break
                 }
                 if FileManager.default.fileExists(atPath: ready.path) {
-                    // The replacement has restored the session and acquired its power assertion.
                     try Data().write(to: directory.appendingPathComponent("commit"), options: .atomic)
                     committed = true
                     replacement = nil
@@ -290,7 +283,6 @@ public final class IdleMemoryRecovery: NSObject {
             }
         } catch {
             diagnostic("handoff failed: \(error)")
-            // Keep the original process and its services if startup or handoff fails.
         }
         if process.isRunning { process.terminate() }
         return interrupted

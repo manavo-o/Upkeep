@@ -39,8 +39,6 @@ public final class KeepAwakeManager {
     private(set) var keepsAwakeWithLidClosed = UserDefaults.standard.bool(forKey: closedLidPreferenceKey)
     let closedLid = ClosedLidSession()
 
-    /// Computed on demand so views observing `expiresAt` don't suffer 1 Hz `@Observable` invalidation storms.
-    /// Live window countdowns should bind directly to `expiresAt` via `Text(expiresAt, style: .timer)`.
     public var remainingSeconds: Int? {
         guard isActive, let expiresAt else { return nil }
         return max(0, Int(expiresAt.timeIntervalSinceNow.rounded(.up)))
@@ -93,7 +91,6 @@ public final class KeepAwakeManager {
             self.assertionID = newID
             self.usingIOKitAssertion = true
 
-            // For displayAndSystem, also guarantee system idle sleep is prevented
             if mode == .displayAndSystem {
                 var sysID: IOPMAssertionID = 0
                 if IOPMAssertionCreateWithName(
@@ -106,7 +103,6 @@ public final class KeepAwakeManager {
                 }
             }
         } else {
-            // Resilient macOS Foundation fallback when IOKit powerd Mach port is restricted
             self.activityToken = ProcessInfo.processInfo.beginActivity(
                 options: mode.activityOptions,
                 reason: reason

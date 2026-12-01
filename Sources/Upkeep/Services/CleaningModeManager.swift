@@ -40,7 +40,6 @@ public final class CleaningModeManager {
     private init() {
         hasAccessibility = Self.hasAccessibilityPermission(prompt: false)
 
-        // Observe macOS system-wide accessibility setting changes
         DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.accessibility.api"),
             object: nil,
@@ -51,7 +50,6 @@ public final class CleaningModeManager {
             }
         }
 
-        // Clean up input lock and restore cursor association if application terminates
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -62,9 +60,7 @@ public final class CleaningModeManager {
             }
         }
 
-        // Initialize the atomic before installing signal handlers.
         Self.ownsPointerLock.store(false, ordering: .relaxed)
-        // A cancelled replacement must leave another process's pointer lock alone.
         signal(SIGINT) { _ in
             CleaningModeManager.releasePointerIfOwned()
             Foundation.exit(0)
@@ -85,8 +81,6 @@ public final class CleaningModeManager {
             return true
         }
 
-        // Direct session tap probe: accurately tests actual input interception permissions
-        // even if AXIsProcessTrusted has a stale process-internal cache
         let probe = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -110,7 +104,6 @@ public final class CleaningModeManager {
             permissionDenied = false
             return
         }
-        // Avoid spawning a throwaway CGEvent Mach port on MainActor on every window focus
         let now = Date()
         guard now.timeIntervalSince(lastPermissionProbeAt) > 2.0 else { return }
         lastPermissionProbeAt = now
@@ -131,8 +124,6 @@ public final class CleaningModeManager {
     }
 
     public func openAccessibilitySettings() {
-        // Register the running Upkeep.app bundle directly with macOS Accessibility TCC
-        // so System Settings lists Upkeep itself before opening the pane.
         if !hasAccessibility {
             hasPromptedThisSession = true
             let trusted = Self.hasAccessibilityPermission(prompt: true)
@@ -169,7 +160,7 @@ public final class CleaningModeManager {
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
             (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << 14) // NX_SYSDEFINED media keys
+            (1 << 14)
 
         if lockPointer {
             eventMask |= (1 << CGEventType.leftMouseDown.rawValue) |
@@ -214,7 +205,6 @@ public final class CleaningModeManager {
                     }
                 }
 
-                // Swallow targeted input while locked
                 return nil
             },
             userInfo: userInfo
@@ -276,9 +266,8 @@ public final class CleaningModeManager {
     }
 
     private func handleInterceptedEvent(type: CGEventType, keyCode: Int64, flags: CGEventFlags, isRepeat: Bool) {
-        let isCmdEsc = (keyCode == 53) && flags.contains(.maskCommand) // 53 = kVK_Escape
+        let isCmdEsc = (keyCode == 53) && flags.contains(.maskCommand)
 
-        // Failsafe unlock 1: 1.0s Hold ⌘ + Esc
         if type == .keyDown && isCmdEsc && !isRepeat && holdUnlockTask == nil {
             holdStartDate = Date()
             holdUnlockTask = Task { [weak self] in
@@ -297,7 +286,6 @@ public final class CleaningModeManager {
             cancelHoldUnlock()
         }
 
-        // Failsafe unlock 2: Tap ⌘ six times rapidly
         if type == .flagsChanged && flags.contains(.maskCommand) {
             registerCommandTap()
         }

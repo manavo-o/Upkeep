@@ -1,11 +1,6 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Mole Cleaner Tab
-
-/// macOS 27 Control Center-styled Cleaner Tab.
-/// Features a live dry-run scan preview, categorized cache candidates,
-/// progress states, and an Apple HIG-compliant destructive purge confirmation.
 public struct MenuBarCleanerTab: View {
     @Bindable var vm: TrayViewModel
     @State private var hoveredLineIndex: Int?
@@ -45,8 +40,6 @@ public struct MenuBarCleanerTab: View {
             }
         }
     }
-
-    // MARK: - Header Bar
 
     private var headerBar: some View {
         HStack(spacing: 10) {
@@ -127,8 +120,6 @@ public struct MenuBarCleanerTab: View {
         }
         return MenuBarTheme.Colors.moleClean
     }
-
-    // MARK: - Content Body
 
     @ViewBuilder
     private var contentBody: some View {
@@ -219,8 +210,6 @@ public struct MenuBarCleanerTab: View {
         }
     }
 
-    // MARK: - Row Rendering
-
     private func cleanLineRow(_ line: String, index: Int) -> some View {
         let isHeader = line.hasPrefix("➤")
         let isCandidate = line.hasPrefix("○") || line.hasPrefix("◎")
@@ -271,8 +260,6 @@ public struct MenuBarCleanerTab: View {
         .accessibilityLabel("\(a11yPrefix): \(stripped)")
         .padding(.top, isHeader ? 4 : 0)
     }
-
-    // MARK: - Footer Confirmation & Actions
 
     @ViewBuilder
     private var footerActionBar: some View {
@@ -336,11 +323,6 @@ public struct MenuBarCleanerTab: View {
     }
 }
 
-// MARK: - Mole Uninstaller Tab
-
-/// macOS 27 Control Center-styled Uninstaller Tab.
-/// Features a native macOS search field, personal data removal toggle,
-/// crisp app icons via AppKit, and stable non-collapsing fixed-height ScrollView.
 public struct MenuBarUninstallerTab: View {
     @Bindable var vm: TrayViewModel
 
@@ -411,8 +393,6 @@ public struct MenuBarUninstallerTab: View {
         }
     }
 
-    // MARK: - Options & Count
-
     private var optionsRow: some View {
         HStack {
             Toggle(isOn: $vm.includePersonalData) {
@@ -438,8 +418,6 @@ public struct MenuBarUninstallerTab: View {
             }
         }
     }
-
-    // MARK: - App List Container (Fixed Height)
 
     @ViewBuilder
     private var appListContainer: some View {
@@ -519,8 +497,6 @@ public struct MenuBarUninstallerTab: View {
         }
     }
 
-    // MARK: - Status Bar
-
     @ViewBuilder
     private var statusBar: some View {
         if let status = vm.uninstallStatus {
@@ -538,9 +514,6 @@ public struct MenuBarUninstallerTab: View {
     }
 }
 
-// MARK: - Supporting Row Views
-
-/// Individual application row for the Uninstaller tab.
 public struct UninstallerAppRow: View {
     let app: MoleInstalledApp
     let isPending: Bool
@@ -599,12 +572,11 @@ public struct UninstallerAppRow: View {
     }
 }
 
-/// Native macOS App Icon renderer with NSCache-backed asynchronous pre-rasterized 64x64px CGImage thumbnails.
 public struct AppIconView: View {
     private static let iconCache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
         cache.countLimit = 128
-        cache.totalCostLimit = 4 * 1024 * 1024 // 4 MB cap (~16 KB per 64x64 RGBA8 thumbnail)
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 

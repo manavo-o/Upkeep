@@ -2,8 +2,6 @@ import AppKit
 import CoreServices
 import Foundation
 
-/// Passive, coalesced macOS FSEvents monitor that keeps Rust's persistent APFS directory-size
-/// cache coherent across app launches with near-zero idle CPU.
 public final class APFSSizeCacheMonitor: @unchecked Sendable {
     public static let shared = APFSSizeCacheMonitor()
 

@@ -129,7 +129,6 @@ public final class HomebrewHUDModel {
             let localOnly = activeTab == .installed || activeTab == .upgrades
             isLoading = localOnly || !isWarm
 
-            // Coalesce only sub-frame input bursts when the catalog is warm.
             if !localOnly && isWarm && isRapidInput {
                 try? await Task.sleep(for: .milliseconds(16))
             }

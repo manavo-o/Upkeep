@@ -22,7 +22,6 @@ enum BrewHUDControls {
             let glass = NSGlassEffectView()
             glass.cornerRadius = radius
             if #available(macOS 27.0, *) {
-                // The public macOS 27 property is accessed through KVC so macOS 26 SDK builds remain supported.
                 glass.setValue(interactive, forKey: "effectIsInteractive")
             }
             glass.contentView = content

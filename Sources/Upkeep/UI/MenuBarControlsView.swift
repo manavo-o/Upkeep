@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-// MARK: - MenuBarHeaderView
-
-/// macOS 27 Control Center–style header bar for Upkeep.
-/// Displays app identity, live active status pill when running, and a Liquid Glass Updates button.
 public struct MenuBarHeaderView: View {
     @Bindable public var updater: UpdateManager = .shared
     @Bindable public var keepAwake: KeepAwakeManager = .shared
@@ -37,7 +33,6 @@ public struct MenuBarHeaderView: View {
 
     public var body: some View {
         HStack(spacing: 10) {
-            // App Title & Version
             VStack(alignment: .leading, spacing: 1) {
                 Text("Upkeep")
                     .font(MenuBarTheme.Typography.popoverTitle)
@@ -50,7 +45,6 @@ public struct MenuBarHeaderView: View {
 
             Spacer(minLength: 6)
 
-            // Active Caffeinate indicator pill badge (quiet by default, tinted only when active)
             if keepAwake.isActive {
                 let scopeTag = keepAwake.mode == .displayAndSystem ? "Display" : "System"
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -73,7 +67,6 @@ public struct MenuBarHeaderView: View {
                 }
             }
 
-            // Liquid Glass Updates / Settings Toggle Button
             Button {
                 withAnimation(.snappy(duration: 0.22)) {
                     showUpdaterPanel.toggle()
@@ -124,12 +117,6 @@ public struct MenuBarHeaderView: View {
     }
 }
 
-// MARK: - MenuBarControlsTab
-
-/// Apple HIG macOS 27 Controls hierarchy:
-/// - No minimized mode or duplicate quick-action mini-cards (Cleaner & Uninstaller live in their own tabs).
-/// - Clean grouped sections with Title-Case section headers ("Power & Input", "Developer Tools").
-/// - Full-width rows with primary native controls (Toggle, Lock button, Upgrade/Search) and Liquid Glass pills.
 public struct MenuBarControlsTab: View {
     @Bindable public var vm: TrayViewModel
     public let coordinator: HUDCoordinator
@@ -155,7 +142,6 @@ public struct MenuBarControlsTab: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Section 1: Power & Input (Primary system utilities)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Power & Input")
                     .font(MenuBarTheme.Typography.sectionHeader)
@@ -176,7 +162,6 @@ public struct MenuBarControlsTab: View {
                 .onHover { hoveredGroup = $0 ? "power" : nil }
             }
 
-            // Section 2: Developer Tools
             VStack(alignment: .leading, spacing: 6) {
                 Text("Developer Tools")
                     .font(MenuBarTheme.Typography.sectionHeader)
@@ -195,8 +180,6 @@ public struct MenuBarControlsTab: View {
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
-
-    // MARK: - Caffeinate Grouped Row
 
     private var caffeinateRow: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -251,7 +234,6 @@ public struct MenuBarControlsTab: View {
                 .accessibilityLabel("Toggle Caffeinate")
             }
 
-            // Mode & Duration Controls
             HStack(spacing: 6) {
                 HStack(spacing: 4) {
                     MenuBarPillButton(
@@ -316,8 +298,6 @@ public struct MenuBarControlsTab: View {
             }
         }
     }
-
-    // MARK: - Clean Keys Grouped Row
 
     private var cleanKeysRow: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -448,8 +428,6 @@ public struct MenuBarControlsTab: View {
         .padding(MenuBarTheme.Metrics.tilePadding)
     }
 
-    // MARK: - Homebrew Grouped Row
-
     private var homebrewRow: some View {
         HStack(spacing: 10) {
             ZStack {
@@ -512,10 +490,6 @@ public struct MenuBarControlsTab: View {
     }
 }
 
-// MARK: - MenuBarFooterView
-
-/// Apple HIG-compliant footer bar displaying quiet environment status indicators
-/// and a standard trailing Quit Upkeep (⌘Q) action.
 public struct MenuBarFooterView: View {
     @Bindable public var cleaning: CleaningModeManager = .shared
     @Bindable public var keepAwake: KeepAwakeManager = .shared
@@ -590,10 +564,6 @@ public struct MenuBarFooterView: View {
     }
 }
 
-// MARK: - MenuBarUpdaterPanel
-
-/// Inline updater panel for reviewing updates, repository configuration,
-/// auto-check preferences, and updating CLI tool dependencies.
 public struct MenuBarUpdaterPanel: View {
     @Bindable public var updater: UpdateManager = .shared
     public var vm: TrayViewModel?

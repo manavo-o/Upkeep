@@ -188,7 +188,6 @@ public final class UpdateManager {
                 ])
             }
 
-            // Strip quarantine & verify code signature before swapping asynchronously
             _ = try? await CLIExecutor.run(binary: "xattr", arguments: ["-dr", "com.apple.quarantine", newAppURL.path])
 
             let verifyRes = try await CLIExecutor.run(binary: "codesign", arguments: ["--verify", "--deep", "--strict", newAppURL.path])
@@ -206,7 +205,6 @@ public final class UpdateManager {
             }
 
             statusMessage = "Installing & relaunching…"
-            // Hand off swap + relaunch to a detached shell process after current PID exits with safe rollback
             let pid = ProcessInfo.processInfo.processIdentifier
             let script = """
             while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done
@@ -271,7 +269,6 @@ public final class UpdateManager {
             let rv = i < r.nums.count ? r.nums[i] : 0
             if lv != rv { return lv > rv }
         }
-        // Same numeric version: release (nil) > prerelease (non-nil)
         if l.prerelease == nil && r.prerelease != nil { return true }
         if l.prerelease != nil && r.prerelease == nil { return false }
         if let lp = l.prerelease, let rp = r.prerelease {

@@ -24,8 +24,6 @@ pub use size_cache::{
     upkeep_size_cache_save, upkeep_size_cache_set_fsevents_active,
 };
 
-// MARK: - Bounded Dedicated Rayon Worker Pool (Prevents 8–16 Idle OS Threads in Menu-Bar App)
-
 static WORKER_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 pub(crate) fn worker_pool() -> &'static rayon::ThreadPool {
@@ -42,8 +40,6 @@ pub(crate) fn worker_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-// MARK: - Core Data Structures
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrewPackage {
     pub name: String,
@@ -56,7 +52,6 @@ pub struct BrewPackage {
     pub homepage: String,
 }
 
-/// Zero-copy borrowed wire projection for JSON serialization directly from the byte slab.
 #[derive(Serialize)]
 struct BrewPackageRef<'a> {
     name: &'a str,
@@ -137,8 +132,6 @@ pub(crate) fn write_bin_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
     }
 }
 
-/// Computes a 32-bit ASCII character-presence bitmask (bits 0..26 = 'a'..'z', bits 26..32 = digits folded).
-/// Used for L1-resident SoA NEON SIMD pre-filtering before touching `strings` or `nucleo-matcher`.
 #[inline]
 fn ascii_char_mask(s: &str) -> u32 {
     let mut mask = 0u32;
@@ -153,7 +146,6 @@ fn ascii_char_mask(s: &str) -> u32 {
     mask
 }
 
-/// Fast IEEE CRC32 (256-entry compile-time table) for zero-copy `mmap` cache integrity verification.
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0u32;
@@ -220,9 +212,6 @@ impl Drop for MmapBacking {
     }
 }
 
-/// Contiguous byte-slab catalog with optional zero-copy `mmap` backing, L1-resident SoA ASCII bitmasks
-/// (`name_masks` + `desc_masks`), and a lightweight ~15 KB mutable `flags_overlay` so local Cellar/Caskroom
-/// refreshes never dirty clean file-backed `mmap` pages.
 #[derive(Default)]
 struct BrewCatalogSlab {
     mmap: Option<MmapBacking>,
@@ -263,8 +252,6 @@ impl BrewCatalogSlab {
     fn len(&self) -> usize {
         self.mmap_count + self.owned_entries.len()
     }
-
-
 
     #[inline]
     fn mmap_bytes(&self) -> &[u8] {
@@ -340,8 +327,6 @@ impl BrewCatalogSlab {
         (self.flags_overlay[idx] & FLAG_INSTALLED) != 0
     }
 
-
-
     #[inline]
     fn entry_at(&self, idx: usize) -> &SlabPackage {
         if idx < self.mmap_count {
@@ -363,7 +348,6 @@ impl BrewCatalogSlab {
         } else {
             &self.owned_strings
         };
-        // SAFETY: `owned_strings` is only populated from `&str`, and `mmap_strings` is CRC32-verified cache written from `&str`.
         unsafe { std::str::from_utf8_unchecked(&buf[start..end]) }
     }
 
@@ -384,8 +368,6 @@ impl BrewCatalogSlab {
         let e = self.entry_at(idx);
         self.str_of_at(idx, e.api_ver)
     }
-
-
 
     #[inline]
     fn version_of(&self, idx: usize) -> &str {
@@ -575,13 +557,10 @@ pub struct BrewSearchIndex {
 
 pub struct BrewSearchCancellation(AtomicBool);
 
-// Thread-local Matcher ONLY for single-pair `upkeep_fuzzy_score` (never touched by Rayon workers).
 thread_local! {
     static TL_SINGLE_MATCHER: RefCell<(Matcher, Vec<char>)> =
         RefCell::new((Matcher::new(Config::DEFAULT), Vec::with_capacity(256)));
 }
-
-// MARK: - Zero-Allocation String & Sorting Helpers
 
 pub(crate) fn cstr_to_str<'a>(ptr: *const c_char) -> &'a str {
     if ptr.is_null() {
@@ -606,7 +585,6 @@ fn write_fixed_cstr(src: &str, dst: &mut [c_char]) {
     dst[copy_len] = 0;
 }
 
-/// Zero-allocation check for `haystack == prefix || haystack.starts_with(format!("{prefix}{sep}"))`.
 #[inline]
 pub(crate) fn eq_or_starts_with_sep(haystack: &str, prefix: &str, sep: u8) -> bool {
     let hb = haystack.as_bytes();
@@ -617,7 +595,6 @@ pub(crate) fn eq_or_starts_with_sep(haystack: &str, prefix: &str, sep: u8) -> bo
     hb.len() == pb.len() || hb[pb.len()] == sep
 }
 
-/// Zero-allocation check for `haystack.starts_with(format!("{prefix}{sep}"))`.
 #[inline]
 pub(crate) fn starts_with_sep(haystack: &str, prefix: &str, sep: u8) -> bool {
     let hb = haystack.as_bytes();
@@ -625,7 +602,6 @@ pub(crate) fn starts_with_sep(haystack: &str, prefix: &str, sep: u8) -> bool {
     hb.len() > pb.len() && hb[pb.len()] == sep && &hb[..pb.len()] == pb
 }
 
-/// Zero-allocation check for `haystack == format!("{prefix}{suffix}")`.
 #[inline]
 fn eq_with_suffix(haystack: &str, prefix: &str, suffix: &str) -> bool {
     haystack.len() == prefix.len() + suffix.len()
@@ -633,7 +609,6 @@ fn eq_with_suffix(haystack: &str, prefix: &str, suffix: &str) -> bool {
         && haystack.ends_with(suffix)
 }
 
-/// Zero-allocation ASCII case-insensitive prefix check.
 #[inline]
 fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
     let hb = haystack.as_bytes();
@@ -641,7 +616,6 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
     hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
-/// Zero-allocation ASCII case-insensitive comparison.
 #[inline]
 fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
     let mut ai = a.bytes();
@@ -661,7 +635,6 @@ fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Natural version comparison (e.g. "1.10.0" > "1.2.0", "1.2.3_1" > "1.2.3").
 fn cmp_versions_natural(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -706,7 +679,6 @@ fn cmp_versions_natural(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len())
 }
 
-/// NEON/SIMD-accelerated zero-allocation ASCII case-insensitive substring position via `memchr2`.
 #[inline]
 fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -735,8 +707,6 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> 
 fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     find_ascii_case_insensitive(haystack, needle).is_some()
 }
-
-// MARK: - macOS getattrlistbulk APFS-Accurate Directory Sizing (Scoped Scratch, Work-Stealing)
 
 #[cfg(target_os = "macos")]
 mod macos_bulk {
@@ -818,15 +788,12 @@ mod macos_bulk {
         ) -> c_int;
     }
 
-    /// Reusable arena across all DFS recursion levels so subdirectories incur zero Vec allocations.
     struct DfsArena {
         path_bytes: Vec<u8>,
         child_names: Vec<u8>,
         child_offsets: Vec<usize>,
     }
 
-    /// Scoped per-worker scratch buffers (128 KB bulk buffer + reusable DFS arena).
-    /// Allocated via `map_init` and automatically freed when the scan ends — zero permanent TLS RSS.
     pub(crate) struct BulkScratch {
         buf: Vec<u8>,
         path_buf: Vec<u8>,
@@ -847,9 +814,6 @@ mod macos_bulk {
         }
     }
 
-    /// Lock-free per-task accumulator: ordinary files sum directly into `bytes`, while
-    /// hardlinked files (`link_count > 1`) record `(obj_key, bytes)` for a single top-level
-    /// deduplication pass — zero `Mutex` contention across Rayon workers.
     #[derive(Default)]
     struct SizeAcc {
         bytes: u64,
@@ -884,8 +848,6 @@ mod macos_bulk {
         }
     }
 
-    /// Shared lock-free `getattrlistbulk` parser for an open directory FD.
-    /// Requests `ATTR_DIR_ENTRYCOUNT` so empty subdirectories are skipped without `openat`/`close`.
     fn parse_fd_bulk<F>(fd: c_int, buf: &mut [u8], acc: &mut SizeAcc, mut on_dir: F)
     where
         F: FnMut(&[u8]),
@@ -980,7 +942,6 @@ mod macos_bulk {
                     }
                 }
 
-                // dirattr is packed strictly after commonattr and before fileattr.
                 let mut dir_entry_count: Option<u32> = None;
                 if returned.dirattr & ATTR_DIR_ENTRYCOUNT != 0 {
                     if field + 4 <= entry.len() {
@@ -992,7 +953,6 @@ mod macos_bulk {
                 }
 
                 if obj_type == VDIR {
-                    // Skip empty subdirectories immediately (saves openat + getattrlistbulk + close).
                     if dir_entry_count != Some(0)
                         && !name_bytes.is_empty()
                         && name_bytes != b"."
@@ -1041,10 +1001,6 @@ mod macos_bulk {
         }
     }
 
-    /// Fast bulk staleness check for direct children (up to 64 entries) using a single
-    /// `getattrlistbulk(ATTR_CMN_MODTIME)` syscall instead of up to 64 `lstat` calls.
-    /// Returns `Some(true)` if all checked children have `mtime <= cutoff_secs`, `Some(false)`
-    /// if any child is newer, or `None` if `path` could not be opened as a directory.
     pub(crate) fn is_dir_children_stale_bulk(path: &Path, cutoff_secs: i64) -> Option<bool> {
         let mut path_buf = Vec::with_capacity(path.as_os_str().len() + 1);
         path_buf.extend_from_slice(path.as_os_str().as_encoded_bytes());
@@ -1166,7 +1122,6 @@ mod macos_bulk {
         });
     }
 
-    /// Single-FD zero-PathBuf DFS fallback for extreme nesting depths (> 16), keeping FD usage at 1.
     fn walk_deep_single_fd(
         buf: &mut [u8],
         arena: &mut DfsArena,
@@ -1215,8 +1170,6 @@ mod macos_bulk {
         arena.child_offsets.truncate(offsets_base);
     }
 
-    /// Zero-PathBuf `openat` DFS bounded to 16 open FDs per thread.
-    /// Avoids touching `arena.path_bytes` at depth < 16; lazily reconstructs full path only if depth == 16.
     fn walk_openat_dfs(
         dirfd: c_int,
         depth: u8,
@@ -1256,7 +1209,6 @@ mod macos_bulk {
                     unsafe { close(child_fd) };
                 }
             } else {
-                // Rare deep-tree boundary: reconstruct full path lazily from root + 16 ancestors
                 arena.path_bytes.truncate(root_len);
                 for &(a_start, a_len) in ancestors.iter() {
                     arena.path_bytes.push(b'/');
@@ -1311,9 +1263,6 @@ mod macos_bulk {
         Some(acc)
     }
 
-    /// Work-stealing `getattrlistbulk` walker using a caller-owned scoped `BulkScratch`.
-    /// Stays serial for small/medium directories; fans wide roots (>= 8 subdirs) onto the shared
-    /// bounded `worker_pool()` so idle workers steal work from skewed giant trees (e.g. DerivedData, Xcode).
     pub fn calculate_dir_size_bulk_serial(path: &Path, scratch: &mut BulkScratch) -> Option<u64> {
         let mut subdirs: Vec<PathBuf> = Vec::new();
         let mut own = read_single_dir_bulk(path, true, scratch, &mut subdirs)?;
@@ -1343,7 +1292,6 @@ mod macos_bulk {
         Some(own.finalize())
     }
 
-    /// Single-root parallel `getattrlistbulk` walker using the bounded worker pool and scoped scratch.
     pub fn calculate_dir_size_bulk(path: &Path) -> Option<u64> {
         let mut root_scratch = BulkScratch::new();
         let mut subdirs: Vec<PathBuf> = Vec::new();
@@ -1421,8 +1369,6 @@ fn calculate_dir_size_fallback(path: &Path, seen_inodes: &mut HashSet<(u64, u64)
     total
 }
 
-/// Accurate physical disk size using FSEvents-backed cache lookup, `open`-first
-/// (skips redundant `lstat` for directories), and a scoped `BulkScratch` with work-stealing.
 pub(crate) fn calculate_path_size_accurate_with_scratch(
     path: &Path,
     #[allow(unused_variables)] scratch: &mut BulkScratch,
@@ -1486,8 +1432,6 @@ pub(crate) fn calculate_path_size_accurate(path: &Path) -> u64 {
     0
 }
 
-// MARK: - Homebrew Search Index & Parallel SIMD JSON + Direct Disk Merging
-
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_new() -> *mut BrewSearchIndex {
     Box::into_raw(Box::new(BrewSearchIndex {
@@ -1507,7 +1451,6 @@ extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
 }
 
-/// Immediately evicts all indexed packages and releases slab buffers back to macOS.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_clear(ptr: *mut BrewSearchIndex) {
     if ptr.is_null() {
@@ -1578,12 +1521,10 @@ fn load_api_slices_internal(
     casks_bytes: &[u8],
     prefix: &str,
 ) -> u32 {
-    // Release old slab before building the new one to prevent 2x steady-state peak RSS.
     if let Ok(mut guard) = index.slab.write() {
         *guard = BrewCatalogSlab::default();
     }
 
-    // Parse formula.json, cask.json (SIMD field-skipping), and local Cellar/Caskroom in parallel.
     let (installed, (formulae_opt, casks_opt)) = worker_pool().install(|| {
         rayon::join(
             || scan_brew_dirs_internal(prefix),
@@ -1720,8 +1661,6 @@ fn mmap_readonly_any(path: &Path) -> Option<MmapBacking> {
     Some(MmapBacking { ptr, len })
 }
 
-/// Memory-maps `formula.json` and `cask.json` read-only and ingests them in parallel
-/// via the SIMD field-skipping parser directly into the compact byte slab.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_load_api_files(
     ptr: *mut BrewSearchIndex,
@@ -1775,7 +1714,6 @@ pub extern "C" fn upkeep_brew_index_load_api_files(
     }
 }
 
-/// Zero-copy raw byte slice loader for Homebrew `formula.json` and `cask.json`.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_load_api_bytes(
     ptr: *mut BrewSearchIndex,
@@ -1842,7 +1780,6 @@ fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> boo
     let mut buf = Vec::with_capacity(total_len);
     buf.resize(BREW_CACHE_HEADER_LEN, 0);
 
-    // Section 1: #[repr(C)] SlabPackage array (with rebased owned string offsets)
     for e in guard.mmap_entries() {
         let mut copy = *e;
         copy.flags &= FLAG_CASK;
@@ -1884,7 +1821,6 @@ fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> boo
         buf.extend_from_slice(raw);
     }
 
-    // Section 2: SoA name_masks
     for &m in guard.mmap_name_masks() {
         buf.extend_from_slice(&m.to_ne_bytes());
     }
@@ -1892,7 +1828,6 @@ fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> boo
         buf.extend_from_slice(&m.to_ne_bytes());
     }
 
-    // Section 3: SoA desc_masks
     for &m in guard.mmap_desc_masks() {
         buf.extend_from_slice(&m.to_ne_bytes());
     }
@@ -1900,7 +1835,6 @@ fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> boo
         buf.extend_from_slice(&m.to_ne_bytes());
     }
 
-    // Section 4: Flat UTF-8 strings blob
     buf.extend_from_slice(guard.mmap_strings());
     buf.extend_from_slice(&guard.owned_strings);
 
@@ -2001,7 +1935,6 @@ fn load_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path, prefix
             return 0;
         }
 
-        // Validate all string spans are within bounds so str_of_at is guaranteed memory-safe.
         let entries = unsafe {
             std::slice::from_raw_parts(data.as_ptr().add(entries_off) as *const SlabPackage, count)
         };
@@ -2110,8 +2043,6 @@ fn load_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path, prefix
     }
 }
 
-/// Zero-copy `mmap` loader for `catalog.bin` v2 (<0.5ms, clean file-backed pages)
-/// and parallel merge of local Cellar/Caskroom state into the lightweight overlay.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_load_binary_cache(
     ptr: *mut BrewSearchIndex,
@@ -2130,7 +2061,6 @@ pub extern "C" fn upkeep_brew_index_load_binary_cache(
     load_binary_cache_internal(index, Path::new(cache_path), prefix)
 }
 
-/// Persists the current Homebrew catalog index to a compact `mmap`-ready binary cache atomically.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_save_binary_cache(
     ptr: *const BrewSearchIndex,
@@ -2147,8 +2077,6 @@ pub extern "C" fn upkeep_brew_index_save_binary_cache(
     save_binary_cache_internal(index, Path::new(cache_path))
 }
 
-/// Refreshes only local Cellar/Caskroom/pinned state in-place (~5ms) in `flags_overlay`
-/// without re-parsing API JSON or dirtying `mmap` pages.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_refresh_local(
     ptr: *mut BrewSearchIndex,
@@ -2225,7 +2153,6 @@ pub extern "C" fn upkeep_brew_index_refresh_local(
     installed_count
 }
 
-/// Fast parallel native macOS user cache scanner using getattrlistbulk + bounded Rayon pool.
 #[no_mangle]
 pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -2235,7 +2162,6 @@ pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
     let home_path = PathBuf::from(&home);
     let mut targets: Vec<(&'static str, String, PathBuf)> = Vec::new();
 
-    // 1. User App Caches (top-level entries in ~/Library/Caches, skipping protected Apple caches)
     let caches_dir = home_path.join("Library/Caches");
     if let Ok(entries) = fs::read_dir(&caches_dir) {
         for entry in entries.flatten() {
@@ -2251,7 +2177,6 @@ pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
         }
     }
 
-    // 2. Developer & Package Manager Caches
     let dev_targets: [(&str, &str, PathBuf); 8] = [
         (
             "Developer Tools",
@@ -2292,7 +2217,6 @@ pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
         }
     }
 
-    // 3. User Logs
     let logs_dir = home_path.join("Library/Logs");
     if let Ok(entries) = fs::read_dir(&logs_dir) {
         for entry in entries.flatten() {
@@ -2331,7 +2255,6 @@ pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
     )
 }
 
-/// Returns all installed packages from the merged API + local index as JSON (sorted by name).
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_installed_json(ptr: *const BrewSearchIndex) -> *mut c_char {
     if ptr.is_null() {
@@ -2349,7 +2272,6 @@ pub extern "C" fn upkeep_brew_index_installed_json(ptr: *const BrewSearchIndex) 
     string_to_cstr(serde_json::to_string(&installed).unwrap_or_else(|_| "[]".into()))
 }
 
-/// Zero-JSON packed binary FFI returning all installed packages (sorted by name).
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_installed_bin(
     ptr: *const BrewSearchIndex,
@@ -2391,18 +2313,15 @@ fn score_slab_package_indexed(
     if name_might_match {
         let name = slab.name_of(idx);
 
-        // Tier 1: Exact name match
         if name.eq_ignore_ascii_case(query_lower) {
             return Some(200_000 + installed_bonus);
         }
 
-        // Tier 2: Prefix name match (prefer shorter, closer names)
         if starts_with_ignore_ascii_case(name, query_lower) {
             let extra = (name.len().saturating_sub(query_lower.len()) as u32).min(4_000);
             return Some(120_000 - extra * 10 + installed_bonus);
         }
 
-        // Tier 3: Substring name match (SIMD memchr2, zero allocs)
         if let Some(pos) = find_ascii_case_insensitive(name.as_bytes(), q_bytes) {
             let boundary_bonus: u32 = if pos > 0 {
                 let prev = name.as_bytes()[pos - 1];
@@ -2419,7 +2338,6 @@ fn score_slab_package_indexed(
             return Some(75_000 + boundary_bonus - pos_penalty - len_penalty + installed_bonus);
         }
 
-        // Tier 4: Fuzzy name match (zero-copy Utf32Str for ASCII package names)
         char_buf.clear();
         if let Some(name_score) = pattern.score(Utf32Str::new(name, char_buf), matcher) {
             let len_penalty = (name.len() as u32).min(200) * 10;
@@ -2432,12 +2350,10 @@ fn score_slab_package_indexed(
         }
     }
 
-    // Short-circuit Tier 5 description scan when top-K name matches are already full or bitmask missed.
     if skip_description || !desc_might_match {
         return None;
     }
 
-    // Tier 5: Description match
     let desc = slab.desc_of(idx);
     if !desc.is_empty() {
         let desc_bytes = desc.as_bytes();
@@ -2461,9 +2377,6 @@ fn score_slab_package_indexed(
     None
 }
 
-/// Scans a contiguous SoA slice of `(name_masks, desc_masks)` using ARM64 NEON SIMD
-/// (`vld1q_u32` + `vandq_u32` + `vceqq_u32` + `vmaxvq_u32`) to reject ~90% of non-matching
-/// packages in L1 cache without ever touching `strings` or `nucleo-matcher`.
 #[allow(clippy::too_many_arguments)]
 fn scan_mask_slice(
     slab: &BrewCatalogSlab,
@@ -2528,7 +2441,6 @@ fn scan_mask_slice(
                 }
             }
 
-            // At least one of the 4 lanes matched the bitmask; score matching lanes.
             for lane in 0..4 {
                 let off = i + lane;
                 if !matches_filter(flags[off]) {
@@ -2562,7 +2474,6 @@ fn scan_mask_slice(
         }
     }
 
-    // Scalar loop (handles remaining 0..3 tail elements on aarch64, or full slice when query_mask == 0 / non-aarch64)
     while i < len {
         if (i & 255) == 0 && cancellation.is_some_and(|t| t.0.load(AtomicOrdering::Relaxed)) {
             return false;
@@ -2642,7 +2553,6 @@ fn parallel_score_indices(
     let mut high_tier_count = 0usize;
     let mut scored = Vec::with_capacity(limit.saturating_mul(2).max(64));
 
-    // Single-threaded NEON SoA scan over L1-resident bitmasks (~0.1-0.2 ms for 15k entries, zero Rayon wakeup overhead).
     if slab.mmap_count > 0
         && !scan_mask_slice(
             slab,
@@ -2775,7 +2685,6 @@ pub extern "C" fn upkeep_brew_index_search_cancellable_json(
     string_to_cstr(serde_json::to_string(&top).unwrap_or_else(|_| "[]".into()))
 }
 
-/// Zero-JSON packed binary FFI for cancellable Homebrew search.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_search_cancellable_bin(
     ptr: *const BrewSearchIndex,
@@ -2833,7 +2742,6 @@ pub extern "C" fn upkeep_brew_index_search_json(
     upkeep_brew_index_search_scoped_json(ptr, query_utf8, limit, filter_mode, false)
 }
 
-/// Zero-allocation search: writes matches into caller-allocated UpkeepMatch array.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_search_fast(
     ptr: *const BrewSearchIndex,
@@ -2861,7 +2769,6 @@ pub extern "C" fn upkeep_brew_index_search_fast(
     count
 }
 
-/// Thread-local zero-allocation nucleo fuzzy score for single-pair calls.
 #[no_mangle]
 pub extern "C" fn upkeep_fuzzy_score(
     query_utf8: *const c_char,
@@ -2883,8 +2790,6 @@ pub extern "C" fn upkeep_fuzzy_score(
         }
     })
 }
-
-// MARK: - Application Scanner (Two-Phase Metadata + Parallel APFS Sizing)
 
 #[derive(Deserialize)]
 struct BundleIdPlist {
@@ -2982,7 +2887,6 @@ pub(crate) fn read_bundle_id(app_path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Reads `CFBundleName` and `CFBundleDisplayName` from `Contents/Info.plist`.
 fn read_bundle_names(app_path: &Path) -> Vec<String> {
     let plist_path = app_path.join("Contents").join("Info.plist");
     let Ok(bytes) = fs::read(&plist_path) else {
@@ -3019,9 +2923,6 @@ fn read_bundle_names(app_path: &Path) -> Vec<String> {
     out
 }
 
-/// Discovers installed `.app` bundles across `/Applications` and `~/Applications` (including
-/// 1-level subfolders like `/Applications/Setapp`, `/Applications/Utilities`, and Adobe suites),
-/// skipping dot-prefixed updater staging folders (e.g. `/Applications/.x-update/`).
 fn collect_app_paths() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let search_dirs = [
@@ -3111,8 +3012,6 @@ pub extern "C" fn upkeep_scan_applications_metadata_json() -> *mut c_char {
     result.unwrap_or_else(|_| string_to_cstr("[]".into()))
 }
 
-/// Phase 1 instant app scanner: discovers /Applications and ~/Applications with Info.plist
-/// bundle IDs in parallel without walking bundle contents (`app_size_bytes = 0`).
 #[no_mangle]
 pub extern "C" fn upkeep_scan_applications_metadata(
     out_apps: *mut UpkeepAppRecord,
@@ -3132,8 +3031,6 @@ pub extern "C" fn upkeep_scan_applications_metadata(
     result.unwrap_or(0)
 }
 
-/// Full multi-threaded parallel scanner of /Applications and ~/Applications using
-/// bounded Rayon pool + scoped serial `getattrlistbulk` per app (zero nested Rayon).
 #[no_mangle]
 pub extern "C" fn upkeep_scan_applications(
     out_apps: *mut UpkeepAppRecord,
@@ -3167,7 +3064,6 @@ pub extern "C" fn upkeep_scan_applications(
     result.unwrap_or(0)
 }
 
-/// Computes APFS-accurate disk usage for multiple paths, in input order.
 #[no_mangle]
 pub extern "C" fn upkeep_calculate_path_sizes(
     paths: *const *const c_char,
@@ -3196,7 +3092,6 @@ pub extern "C" fn upkeep_calculate_path_sizes(
     .is_ok()
 }
 
-/// Computes APFS-accurate physical disk usage for a single file or directory path.
 #[no_mangle]
 pub extern "C" fn upkeep_calculate_path_size(path_utf8: *const c_char) -> u64 {
     let result = std::panic::catch_unwind(|| {
@@ -3208,8 +3103,6 @@ pub extern "C" fn upkeep_calculate_path_size(path_utf8: *const c_char) -> u64 {
     });
     result.unwrap_or(0)
 }
-
-// MARK: - Parallel Uninstaller Inspector (Mole-Parity Leftovers + Safety Guards + Caskroom)
 
 const COMMON_APP_NAMES: &[&str] = &[
     "music", "notes", "photos", "finder", "safari", "preview", "calendar",
@@ -3302,7 +3195,6 @@ fn is_common_generic_name(name: &str) -> bool {
         .any(|c| trimmed.eq_ignore_ascii_case(c))
 }
 
-/// Zero-allocation channel/version suffix stripper (eliminates 60 `format!()` allocs per call).
 fn strip_channel_suffix(name: &str) -> Option<String> {
     let trimmed = name.trim();
     let bytes = trimmed.as_bytes();
@@ -3327,7 +3219,6 @@ fn strip_channel_suffix(name: &str) -> Option<String> {
         }
     }
 
-    // Strip trailing version numbers (e.g. "App 2", "App 2025")
     if let Some((head, tail)) = trimmed.rsplit_once(' ') {
         if !tail.is_empty()
             && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -3399,8 +3290,6 @@ fn is_uuid_dir_name(s: &str) -> bool {
             .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
-/// Boundary-aware bundle ID matcher for container, script, and FileProvider directories:
-/// matches `<bid>`, `<bid>.*`, `group.<bid>`, `<TeamID>.<bid>`, `<TeamID>.<bid>.*`.
 fn matches_bundle_id_dir(fname_lower: &str, bundle_ids_lower: &[String]) -> bool {
     bundle_ids_lower.iter().any(|b| {
         if eq_or_starts_with_sep(fname_lower, b, b'.') {
@@ -3536,7 +3425,6 @@ pub(crate) fn is_protected_path(path: &Path, home: &str) -> bool {
     }
     let rest = &path_bytes[home_bytes.len()..];
 
-    // Shared roots that must never be deleted wholesale (zero heap allocations)
     const PROTECTED_EXACT: &[&[u8]] = &[
         b"/.config",
         b"/.cache",
@@ -3550,7 +3438,6 @@ pub(crate) fn is_protected_path(path: &Path, home: &str) -> bool {
         return true;
     }
 
-    // Independent CLI tools (never removed when uninstalling a desktop GUI app)
     const PROTECTED_CLI_PATHS: &[&[u8]] = &[
         b"/.claude", b"/claude", b"/.config/claude", b"/.local/share/claude", b"/.cache/claude",
         b"/.opencode", b"/opencode", b"/.config/opencode", b"/.local/share/opencode", b"/.cache/opencode",
@@ -3629,7 +3516,6 @@ fn launch_plist_owned_by_app(plist_path: &Path, bundle_ids: &[String], app_path:
         !app_path.is_empty() && (p == app_path || starts_with_sep(p, app_trimmed, b'/'))
     };
 
-    // Fast XML plist byte-scanner path (avoids full DOM deserialization for standard XML plists)
     if !bytes.starts_with(b"bplist00") {
         if let Some(label) = extract_xml_plist_string(&bytes, b"<key>Label</key>") {
             if matches_label(&label) {
@@ -3757,7 +3643,6 @@ fn find_installed_cask_parallel(app_name: &str, app_path: &str, prefix: &str) ->
     let needle_bytes = app_bundle_name.as_bytes();
     let normalized_app = normalize_token(app_name);
 
-    // Phase 1: direct app bundle match or .metadata byte search on bounded worker pool
     let direct_match = worker_pool().install(|| {
         tokens.par_iter().find_map_any(|token| {
             let token_dir = caskroom.join(token);
@@ -3806,15 +3691,11 @@ fn find_installed_cask_parallel(app_name: &str, app_path: &str, prefix: &str) ->
         return direct_match;
     }
 
-    // Phase 2: normalized token name fallback
     tokens
         .into_iter()
         .find(|token| normalize_token(token) == normalized_app)
 }
 
-/// Parallel Mole-parity inspector for Uninstaller: discovers user & system leftovers,
-/// applies sibling-app & independent-CLI safety guards, computes APFS sizes concurrently
-/// via scoped `getattrlistbulk`, and matches Homebrew Caskroom in parallel.
 fn inspect_app_uninstall_internal(
     app_name: &str,
     bundle_id: &str,
@@ -3831,7 +3712,6 @@ fn inspect_app_uninstall_internal(
 
         let official_uninstaller_vendor = detect_official_uninstaller_vendor(bundle_id);
 
-        // Run sibling-app detection and Homebrew Caskroom lookup in parallel on bounded pool
         let (has_sibling_app, cask_token) = worker_pool().install(|| {
             rayon::join(
                 || detect_sibling_app(app_name, bundle_id, app_path),
@@ -3852,7 +3732,6 @@ fn inspect_app_uninstall_internal(
                 }
             };
 
-            // 1. Collect all bundle IDs (primary + embedded .appex/.xpc/LoginItems/Preferences/Helpers)
             let mut bundle_ids: Vec<String> = Vec::new();
             if !bundle_id.is_empty() {
                 bundle_ids.push(bundle_id.to_string());
@@ -3872,7 +3751,6 @@ fn inspect_app_uninstall_internal(
                 .iter()
                 .any(|b| b.starts_with("com.apple."));
 
-            // 2. Collect naming variants (filename + CFBundleName/CFBundleDisplayName, respecting sibling-app guard)
             let mut name_keys: Vec<String> = Vec::new();
             collect_name_variants(app_name, &mut name_keys);
             if !has_sibling_app {
@@ -3902,7 +3780,6 @@ fn inspect_app_uninstall_internal(
                 .map(|k| k.to_ascii_lowercase())
                 .collect();
 
-            // 3. Standard ~/Library subdirectories
             const SUBDIRS: [&str; 10] = [
                 "Application Support",
                 "Caches",
@@ -3926,7 +3803,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 4. Boundary-matched extension & group directories
             if !bundle_ids_lower.is_empty() {
                 for rel_dir in [
                     "Group Containers",
@@ -3950,7 +3826,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 5. UUID Sandbox Containers (.com.apple.containermanagerd.metadata.plist) — UUID-filtered parallel scan
             let containers_dir = library.join("Containers");
             if !bundle_ids_lower.is_empty() {
                 if let Ok(entries) = fs::read_dir(&containers_dir) {
@@ -4002,7 +3877,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 6. Saved State, Preferences, ByHost, SyncedPreferences, Cookies, HTTPStorages.binarycookies
             let prefs_dir = library.join("Preferences");
             let byhost_dir = prefs_dir.join("ByHost");
             let synced_dir = library.join("SyncedPreferences");
@@ -4045,7 +3919,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // Prefix-scan Preferences, ByHost, SyncedPreferences (zero inner-loop format! allocs)
             for scan_dir in [&prefs_dir, &byhost_dir, &synced_dir] {
                 if let Ok(entries) = fs::read_dir(scan_dir) {
                     for entry in entries.flatten() {
@@ -4064,7 +3937,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 7. ShipIt, CrashReporter, Updaters, Cookies, DiagnosticReports by name & bundle ID
             for nk in &name_keys {
                 add_if_exists(library.join("Caches").join(format!("{}.ShipIt", nk)), false);
                 add_if_exists(
@@ -4110,7 +3982,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 8. NativeMessagingHosts JSON manifests pointing inside app_path
             if !app_path.is_empty() {
                 let nmh_dirs = [
                     library.join("Application Support/Google/Chrome/NativeMessagingHosts"),
@@ -4145,7 +4016,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 9. XDG paths (~/.config, ~/.cache, ~/.local/share) & User Plug-Ins
             if !has_sibling_app {
                 for xdg_root in [
                     home_path.join(".config"),
@@ -4182,7 +4052,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 10. Vendor-nested folders (<Vendor>/<Product>)
             let parts: Vec<&str> = bundle_id.split('.').collect();
             if parts.len() >= 3 {
                 let vendor = parts[1];
@@ -4203,7 +4072,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 11. Special-app rules (VS Code, Xcode, JetBrains, Android Studio, Claude Desktop, Docker, Anki, Godot)
             let bid_lower = bundle_id.to_ascii_lowercase();
             if bid_lower == "com.microsoft.vscode" {
                 add_if_exists(library.join("Application Support/Code"), false);
@@ -4242,7 +4110,6 @@ fn inspect_app_uninstall_internal(
                 add_if_exists(library.join("Caches/Godot"), false);
             }
 
-            // 12. User LaunchAgents
             let agents_dir = library.join("LaunchAgents");
             if let Ok(entries) = fs::read_dir(&agents_dir) {
                 for entry in entries.flatten() {
@@ -4265,7 +4132,6 @@ fn inspect_app_uninstall_internal(
                 }
             }
 
-            // 13. System-level remnants (unchecked by default; removable with explicit user opt-in + admin auth)
             let sys_lib = Path::new("/Library");
             for subdir in ["Application Support", "Caches", "Logs"] {
                 let dir = sys_lib.join(subdir);
@@ -4354,7 +4220,6 @@ fn inspect_app_uninstall_internal(
                     .collect()
             });
 
-            // Sort user items first (selected first, then held-back), system items last; within each group largest first
             records.sort_unstable_by(|a, b| {
                 a.is_system
                     .cmp(&b.is_system)
@@ -4391,7 +4256,6 @@ pub extern "C" fn upkeep_inspect_app_uninstall_json(
     result.unwrap_or_else(|_| string_to_cstr("{}".to_string()))
 }
 
-/// Zero-JSON packed binary FFI for Uninstaller app inspection.
 #[no_mangle]
 pub extern "C" fn upkeep_inspect_app_uninstall_bin(
     app_name_utf8: *const c_char,
@@ -4431,8 +4295,6 @@ pub extern "C" fn upkeep_inspect_app_uninstall_bin(
     result.unwrap_or_else(|_| UpkeepBinaryBuffer::empty())
 }
 
-// MARK: - Homebrew Cellar & Caskroom Direct Disk Scanner
-
 fn scan_brew_dirs_internal(prefix: &str) -> Vec<BrewPackage> {
     let base = if !prefix.is_empty() && Path::new(prefix).exists() {
         prefix
@@ -4453,7 +4315,6 @@ fn scan_brew_dirs_internal(prefix: &str) -> Vec<BrewPackage> {
         }
     }
 
-    // Resolve active linked keg versions from var/homebrew/linked symlinks
     let mut linked_versions: HashMap<String, String> = HashMap::new();
     let linked_dir = Path::new(base).join("var/homebrew/linked");
     if let Ok(entries) = fs::read_dir(linked_dir) {
@@ -4550,8 +4411,6 @@ pub extern "C" fn upkeep_scan_brew_dirs_json(prefix_utf8: *const c_char) -> *mut
     });
     result.unwrap_or_else(|_| string_to_cstr("[]".to_string()))
 }
-
-// MARK: - ANSI Stripping & Mole Clean Parser
 
 #[no_mangle]
 pub extern "C" fn upkeep_strip_ansi(raw_utf8: *const c_char) -> *mut c_char {
@@ -4708,13 +4567,11 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(guard.name_of(hits[0].1 as usize), "ripgrep");
         assert_eq!(guard.version_of(hits[0].1 as usize), "14.1.0_1");
-        // Verify description match via desc_masks
         let desc_hits = parallel_score_indices(&guard, "highlighting", -1, 10, false, None);
         assert!(!desc_hits.is_empty());
         assert_eq!(guard.name_of(desc_hits[0].1 as usize), "bat");
         drop(guard);
 
-        // Verify v2 mmap binary cache save + reload + CRC32 corruption rejection
         let cache_file = std::env::temp_dir()
             .join(format!("upkeep_mmap_cache_{}.bin", std::process::id()));
         assert!(save_binary_cache_internal(&idx, &cache_file));
@@ -4731,7 +4588,6 @@ mod tests {
             let desc2 = parallel_score_indices(&g2, "highlighting", -1, 10, false, None);
             assert_eq!(g2.name_of(desc2[0].1 as usize), "bat");
         }
-        // Flip a byte in the cache file and verify CRC32 rejects it cleanly
         let mut corrupt = fs::read(&cache_file).unwrap();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xFF;
@@ -4749,7 +4605,6 @@ mod tests {
         upkeep_string_free(hits_with_token);
         upkeep_string_free(hits_without_token);
 
-        // Verify zero-JSON binary buffer FFI
         let bin = upkeep_brew_index_search_cancellable_bin(raw, query.as_ptr(), 10, -1, false, token);
         assert!(bin.len >= 4 && !bin.ptr.is_null());
         let bin_slice = unsafe { std::slice::from_raw_parts(bin.ptr, bin.len) };
@@ -4763,7 +4618,6 @@ mod tests {
         upkeep_string_free(cancelled);
         upkeep_brew_search_cancellation_free(token);
 
-        // Clear releases slab memory back to 0
         upkeep_brew_index_clear(raw);
         assert_eq!(upkeep_brew_index_count(raw), 0);
         upkeep_brew_index_free(raw);

@@ -23,3 +23,7 @@ Instructions and operational gotchas for AI agents working on **Upkeep** (`com.l
   - Shared primitives live in `Sources/Upkeep/UI/UpkeepSettingsComponents.swift` (`.upkeepPrimary` / `.upkeepSecondary` glass button styles, `UpkeepSettingsFormView`, `UpkeepSettingsSection`, `UpkeepSettingsIcon`, `UpkeepSettingsCallout`, `UpkeepStatusRow`, `UpkeepResetButton`, `UpkeepKeycapGroup`, `.upkeepAnnotation(...)`, `.upkeepSoftTopScrollEdge()`).
   - Sidebar search (`⌘F`) and scroll-to-highlight targets live in `Sources/Upkeep/UI/UpkeepSettingsSearch.swift` (`.upkeepSearchTarget(...)`).
   - Keep every pane's toolbar populated in `MainWindowView.swift` so AppKit's `.unified` toolbar maintains a consistent two-line titlebar height across all tabs.
+
+## Code Style
+
+- **No comments in the code.** Do not add line comments (`//`, `///`, `#`), block comments (`/* ... */`), or `MARK:` comments in Swift, Rust, C header, or shell source files (preserve only mandatory compiler/runtime directives such as `// swift-tools-version:` in `Package.swift` and `#!` shebang lines in shell scripts).

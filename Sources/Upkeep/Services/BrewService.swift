@@ -146,7 +146,6 @@ public struct BrewPackageItem: Identifiable, Sendable, Hashable {
     public let isPinned: Bool
     public let homepage: String
 
-    /// Clean, human-readable version string (trims trailing cask build hashes/UUIDs after commas).
     public var displayVersion: String {
         guard !version.isEmpty else { return "" }
         if let comma = version.firstIndex(of: ",") {
@@ -180,7 +179,6 @@ public struct BrewPackageItem: Identifiable, Sendable, Hashable {
     }
 }
 
-/// Fuzzy matcher that delegates to Rust through UpkeepEngine.
 public enum SwiftFuzzyMatcher {
     public static func score(query: String, candidate: String) -> Int? {
         UpkeepEngine.scoreFuzzy(query: query, candidate: candidate)
@@ -199,7 +197,6 @@ public actor BrewService {
     private var backgroundReconcileTask: Task<Void, Never>?
     private var installedCatalogRevision = 0
 
-    // Cached full Homebrew API catalog (~15k formulae + casks) for sub-ms remote search without spawning Ruby `brew search`
     private var lastRemoteCatalogFetch: Date?
     private var inFlightRemoteCatalogTask: Task<Bool, Never>? {
         didSet { updateCatalogActivity() }
@@ -234,7 +231,6 @@ public actor BrewService {
         CLIExecutor.resolveBinary("brew") != nil
     }
 
-    /// Extracts the JSON object payload even if Homebrew prints leading banner lines before `{` or trailing notes after `}`.
     public static func extractJSONObject(from raw: String) -> Data? {
         guard let start = raw.firstIndex(of: "{"),
               let end = raw.lastIndex(of: "}"),
@@ -242,7 +238,6 @@ public actor BrewService {
         return Data(String(raw[start...end]).utf8)
     }
 
-    /// Fast direct filesystem scan of `/opt/homebrew/Cellar`, `Caskroom`, and `var/homebrew/pinned`.
     public static func scanInstalledDirectories(prefix: String = "/opt/homebrew") -> [BrewPackageItem] {
         if let rustItems = UpkeepEngine.scanBrewDirs(prefix: prefix) {
             return rustItems
@@ -275,7 +270,6 @@ public actor BrewService {
         return items.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// Matches an installed `.app` bundle against Homebrew's local Caskroom without spawning Ruby.
     public static func findInstalledCask(forAppName appName: String, appPath: String) -> String? {
         let fm = FileManager.default
         let prefix = fm.fileExists(atPath: "/opt/homebrew/Caskroom") ? "/opt/homebrew" : "/usr/local"
@@ -380,10 +374,6 @@ public actor BrewService {
         return decoded
     }
 
-    /// Fast <5ms Rust-backed installed/outdated loader (stale-while-revalidate).
-    /// Returns immediately from Rust Cellar/Caskroom + mmap catalog.bin on the HUD/search critical path,
-    /// while scheduling a non-blocking background Ruby reconciliation for custom taps/HEAD/cask nuances.
-    /// Pass `forceRefresh: true` to await an authoritative Ruby refresh directly.
     public func loadInstalledAndOutdated(forceRefresh: Bool = false) async throws -> [BrewPackageItem] {
         defer {
             if !Task.isCancelled { scheduleIdleEviction() }
@@ -512,20 +502,16 @@ public actor BrewService {
         lastLoadedAt = nil
     }
 
-    // MARK: - Fast Disk-Cached Homebrew Public JSON API Index
-
     private static var catalogBinURL: URL {
         cacheDirURL.appendingPathComponent("catalog.bin")
     }
 
-    /// Ensures the cached Homebrew JSON API file is fresh on disk without loading 30 MB into Swift RAM.
     private static func ensureCachedJSONFile(urlString: String, cacheFileName: String) async -> (url: URL?, notModified: Bool) {
         let fm = FileManager.default
         try? fm.createDirectory(at: cacheDirURL, withIntermediateDirectories: true)
         let dataURL = cacheDirURL.appendingPathComponent(cacheFileName)
         let etagURL = cacheDirURL.appendingPathComponent(cacheFileName + ".etag")
 
-        // Use on-disk cache immediately if fresher than 6 hours
         if let attrs = try? fm.attributesOfItem(atPath: dataURL.path),
            let modDate = attrs[.modificationDate] as? Date,
            Date().timeIntervalSince(modDate) < 6 * 3600,
@@ -545,7 +531,6 @@ public actor BrewService {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
-        // Use a cacheless ephemeral session + download(for:) so 30 MB formula/cask JSON never enters URLCache or Swift RAM.
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -574,13 +559,11 @@ public actor BrewService {
                 }
             }
         } catch {
-            // Fall through to stale disk cache if offline
         }
 
         return (fm.fileExists(atPath: dataURL.path) ? dataURL : nil, false)
     }
 
-    /// Pre-warms the 15k-package Rust Homebrew index on demand.
     nonisolated var hasPendingCatalogWork: Bool {
         catalogActivity.withLock { $0 }
     }
@@ -603,14 +586,11 @@ public actor BrewService {
         _ = await ensureRemoteCatalogLoaded()
     }
 
-    /// Cancels any pending idle-eviction timer (called when the HUD or Homebrew pane becomes active).
     public func cancelIdleEviction() {
         idleEvictionTask?.cancel()
         idleEvictionTask = nil
     }
 
-    /// Schedules automatic RAM eviction of the 15k-package catalog after `afterSeconds` of inactivity.
-    /// Reloading `catalog.bin` takes ~3ms on the next open, keeping menu-bar idle RSS near zero.
     public func scheduleIdleEviction(afterSeconds seconds: Int = 5) {
         idleEvictionTask?.cancel()
         idleEvictionTask = Task { [weak self] in
@@ -620,7 +600,6 @@ public actor BrewService {
         }
     }
 
-    /// Immediately frees the in-memory 15k Homebrew catalog slab and returns freed pages to macOS.
     public func evictRemoteCatalogIfIdle() {
         idleEvictionTask?.cancel()
         idleEvictionTask = nil
@@ -634,7 +613,6 @@ public actor BrewService {
         malloc_zone_pressure_relief(nil, 0)
     }
 
-    /// Returns true when the remote Homebrew catalog is already warm in memory (zero debounce needed).
     public func hasWarmRemoteIndex() -> Bool {
         rustRemoteIndex.count > 0
     }
@@ -660,7 +638,6 @@ public actor BrewService {
             let fm = FileManager.default
             let binURL = Self.catalogBinURL
             let hasBinCache = fm.fileExists(atPath: binURL.path)
-            // Ultra-fast <5ms cold-start path: load compact binary cache directly into Rust's byte slab.
             if hasBinCache,
                let attrs = try? fm.attributesOfItem(atPath: binURL.path),
                let modDate = attrs[.modificationDate] as? Date,
@@ -681,14 +658,12 @@ public actor BrewService {
 
             let (fRes, cRes) = await (formulaeFetch, casksFetch)
 
-            // If both ETags returned 304 Not Modified and catalog.bin exists, load binary cache directly.
             if fRes.notModified && cRes.notModified && hasBinCache {
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: binURL.path)
                 if rustIndex.loadBinaryCache(path: binURL.path) > 0 {
                     return true
                 }
             }
-            // Stream directly from disk into Rust's contiguous byte slab (avoids 30 MB Swift Data spike).
             let loadedCount = rustIndex.loadAPIFiles(formulaePath: fRes.url?.path, casksPath: cRes.url?.path)
             if loadedCount > 0 {
                 rustIndex.saveBinaryCache(path: binURL.path)
@@ -737,7 +712,6 @@ public actor BrewService {
     }
 
     private func searchConfiguredTaps(query trimmed: String, filterCasks: Bool?) async throws -> [BrewPackageItem] {
-        // The description search also covers packages in locally configured taps.
         let result = try await CLIExecutor.run(
             binary: "brew",
             arguments: ["search", "--desc", "--", trimmed],
@@ -783,7 +757,6 @@ public actor BrewService {
            package.commandName == package.name || package.commandName == installed.commandName {
             return installed
         }
-        // The Rust search index can carry a snapshot of an earlier local scan.
         return BrewPackageItem(
             name: package.name, description: package.description,
             version: package.isInstalled ? "" : package.version,
@@ -924,7 +897,6 @@ public actor BrewService {
             throw error
         }
 
-        // A failed bulk operation can still have changed some installed packages.
         if arguments.first != "doctor" { invalidateInstalledCatalog() }
         if arguments.first == "update", result.succeeded { await invalidateRemoteCatalog() }
         await BrewLogStore.shared.record(

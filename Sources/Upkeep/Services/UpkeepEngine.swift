@@ -1,12 +1,10 @@
 import Foundation
 import CUpkeepCore
 
-/// Swift bindings for the Rust `upkeep_core` C ABI.
 public enum UpkeepEngine {
 
     private static let sharedJSONDecoder = JSONDecoder()
 
-    /// Decodes a NUL-terminated UTF-8 JSON buffer returned by Rust without intermediate String/Data copies.
     @inline(__always)
     fileprivate static func decodeRustJSON<T: Decodable>(
         _ type: T.Type,
@@ -17,7 +15,6 @@ public enum UpkeepEngine {
         return try? sharedJSONDecoder.decode(type, from: data)
     }
 
-    /// Zero-JSON decoder for packed binary `UpkeepBinaryBuffer` returned by Rust Brew search / installed FFI.
     fileprivate static func decodeBrewBinaryBuffer(_ buf: UpkeepBinaryBuffer) -> [BrewPackageItem] {
         guard let ptr = buf.ptr, buf.len >= 4 else { return [] }
         let raw = UnsafeRawBufferPointer(start: ptr, count: buf.len)
@@ -65,7 +62,6 @@ public enum UpkeepEngine {
         return results
     }
 
-    /// Parallel Rust scan of Homebrew Cellar, Caskroom, and pinned kegs on disk.
     public static func scanBrewDirs(prefix: String = "/opt/homebrew") -> [BrewPackageItem]? {
         struct WireBrewPackage: Decodable {
             let name: String
@@ -96,8 +92,6 @@ public enum UpkeepEngine {
             )
         }
     }
-
-    // MARK: - Persistent Rust Brew Search Index
 
     public final class RustBrewIndex: @unchecked Sendable {
         private let itemsLock = NSLock()
@@ -143,7 +137,6 @@ public enum UpkeepEngine {
             return Int(upkeep_brew_index_count(ptr))
         }
 
-        /// Immediately evicts the in-memory Rust slab and Swift snapshot to minimize idle RAM.
         public func clear() {
             itemsLock.lock()
             items.removeAll()
@@ -174,14 +167,11 @@ public enum UpkeepEngine {
             self.items = items
             itemsLock.unlock()
 
-            // Rust index uses its own internal RwLock; no outer Swift lock needed.
             _ = jsonStr.withCString { cstr in
                 upkeep_brew_index_load_json(ptr, cstr)
             }
         }
 
-        /// Streaming disk-file loader for Homebrew `formula.json` and `cask.json`.
-        /// Streams directly into Rust's contiguous byte slab without loading raw JSON into Swift RAM.
         @discardableResult
         public func loadAPIFiles(formulaePath: String?, casksPath: String?, prefix: String = "/opt/homebrew") -> Int {
             guard let ptr else { return 0 }
@@ -197,8 +187,6 @@ public enum UpkeepEngine {
             return Int(loadedCount)
         }
 
-        /// Zero-copy raw-byte loader for Homebrew `formula.json` and `cask.json`.
-        /// Parses both files and merges local Cellar/Caskroom state in parallel inside Rust.
         @discardableResult
         public func loadAPI(formulaeData: Data?, casksData: Data?, prefix: String = "/opt/homebrew") -> Int {
             guard let ptr else { return 0 }
@@ -221,7 +209,6 @@ public enum UpkeepEngine {
             return Int(loadedCount)
         }
 
-        /// Loads the compact binary Homebrew catalog cache (<5ms) and merges local Cellar/Caskroom state in parallel.
         @discardableResult
         public func loadBinaryCache(path: String, prefix: String = "/opt/homebrew") -> Int {
             guard let ptr else { return 0 }
@@ -233,7 +220,6 @@ public enum UpkeepEngine {
             return Int(loaded)
         }
 
-        /// Persists the current Homebrew catalog index to a compact binary cache file atomically.
         @discardableResult
         public func saveBinaryCache(path: String) -> Bool {
             guard let ptr else { return false }
@@ -242,7 +228,6 @@ public enum UpkeepEngine {
             }
         }
 
-        /// Refreshes local Cellar/Caskroom/pinned state in-place (~5ms) without re-parsing API JSON.
         @discardableResult
         public func refreshLocal(prefix: String = "/opt/homebrew") -> Int {
             guard let ptr else { return 0 }
@@ -252,7 +237,6 @@ public enum UpkeepEngine {
             return Int(count)
         }
 
-        /// Returns installed packages (with outdated/pinned/description metadata) via zero-JSON binary FFI.
         public func installedPackages() -> [BrewPackageItem] {
             guard let ptr else { return [] }
             let buf = upkeep_brew_index_installed_bin(ptr)
@@ -260,7 +244,6 @@ public enum UpkeepEngine {
             return UpkeepEngine.decodeBrewBinaryBuffer(buf)
         }
 
-        /// Searches directly inside the Rust index and decodes top-N hits via zero-JSON binary FFI.
         public func searchJSON(
             query: String,
             filterCasks: Bool?,
@@ -307,7 +290,6 @@ public enum UpkeepEngine {
             }
         }
 
-        /// Zero-allocation index search when Swift already holds the matching `items` slice.
         public func search(query: String, filterCasks: Bool?, limit: Int = 120) -> [BrewPackageItem] {
             guard let ptr else { return [] }
             let filterMode: Int32 = filterCasks == nil ? -1 : (filterCasks! ? 1 : 0)
@@ -335,9 +317,6 @@ public enum UpkeepEngine {
         }
     }
 
-    // MARK: - Zero-Allocation Fuzzy Matcher
-
-    /// UTF-8 fuzzy matching with Rust’s thread-local nucleo matcher.
     public static func scoreFuzzy(query: String, candidate: String) -> Int? {
         if query.isEmpty { return 0 }
 
@@ -349,10 +328,7 @@ public enum UpkeepEngine {
         return s >= 0 ? Int(s) : nil
     }
 
-    // MARK: - Fast Byte-Stream ANSI Escape Stripper
-
     public static func stripANSI(_ input: String) -> String {
-        // Fast path: zero allocations and zero FFI overhead when no ESC (0x1B) byte is present.
         guard input.utf8.contains(0x1B) else { return input }
 
         return input.withCString { cstr in
@@ -361,8 +337,6 @@ public enum UpkeepEngine {
             return String(cString: out)
         }
     }
-
-    // MARK: - Mole Clean Parser (Dual Delimiters: '·' and '|')
 
     public static func parseMoleCleanOutput(_ raw: String, isDryRun: Bool) -> MoleCleanSummary {
         struct WireSummary: Decodable {
@@ -437,10 +411,6 @@ public enum UpkeepEngine {
         )
     }
 
-    // MARK: - Two-Phase & Parallel Application Scanner
-
-    /// Phase 1 instant app discovery (<15ms): reads app names, paths, and Info.plist bundle IDs
-    /// without blocking on recursive directory size walks.
     public static func scanInstalledApplicationsMetadata() async -> [MoleInstalledApp] {
         return await Task.detached(priority: .userInitiated) {
             struct AppMetadata: Decodable {
@@ -464,7 +434,6 @@ public enum UpkeepEngine {
         }.value
     }
 
-    /// Full parallel scanner of /Applications and ~/Applications with APFS-accurate bundle sizes.
     public static func scanInstalledApplications() async -> [MoleInstalledApp] {
         await sizeInstalledApplications(scanInstalledApplicationsMetadata())
     }
@@ -500,14 +469,11 @@ public enum UpkeepEngine {
         }.value
     }
 
-    /// Computes accurate physical disk usage for a single file or directory path.
     public static func calculatePathSize(atPath path: String) -> Int64 {
         return path.withCString { cstr in
             Int64(upkeep_calculate_path_size(cstr))
         }
     }
-
-    // MARK: - Persistent APFS Directory-Size Cache (FSEvents-Coherent)
 
     @discardableResult
     public static func loadSizeCache(path: String) -> Int {
@@ -531,8 +497,6 @@ public enum UpkeepEngine {
         upkeep_size_cache_clear()
     }
 
-    /// Parallel Rust Uninstaller inspector (Mole-parity leftovers + APFS sizes + Caskroom match)
-    /// decoded via zero-JSON packed binary FFI.
     public static func inspectAppForUninstallRust(
         app: MoleInstalledApp,
         brewPrefix: String = "/opt/homebrew"
@@ -631,8 +595,6 @@ public enum UpkeepEngine {
         }.value
     }
 
-    /// Comprehensive native macOS Cleaner dry-run scanner via Rust getattrlistbulk + Rayon
-    /// and zero-JSON packed binary FFI.
     public static func scanCleanerNative() async -> CleanerScanResult {
         return await Task.detached(priority: .userInitiated) {
             let buf = upkeep_scan_cleaner_bin()
@@ -743,7 +705,6 @@ public enum UpkeepEngine {
         }.value
     }
 
-    /// Safe parallel native Rust Cleaner executor with strict allowlist & symlink guards.
     public static func cleanPathsNative(_ paths: [String], dryRun: Bool = false) async -> CleanExecutionResult {
         return await Task.detached(priority: .userInitiated) {
             struct WireFailedItem: Decodable {

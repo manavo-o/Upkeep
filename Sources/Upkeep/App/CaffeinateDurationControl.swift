@@ -123,7 +123,6 @@ final class CaffeinateDurationControl: NSView {
         let fadeIn = expanded && window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         sliderContent.alphaValue = fadeIn ? 0.65 : 1
         sliderContent.isHidden = !expanded
-        // AppKit relays each frame change to the menu, so resize once and animate only the controls.
         setFrameSize(size)
         if fadeIn {
             UpkeepMotion.animateAppKit(duration: UpkeepMotion.entranceDuration, timing: .easeOut) {
@@ -142,7 +141,6 @@ final class CaffeinateDurationControl: NSView {
         let symbol = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.forward", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         if let symbol {
-            // Give both symbols the same layout metrics and leave five points after the icon slot.
             let size = NSSize(width: 16, height: 14)
             let origin = NSPoint(x: (11 - symbol.size.width) / 2, y: (size.height - symbol.size.height) / 2)
             let paddedSymbol = NSImage(size: size, flipped: false) { _ in
@@ -176,7 +174,6 @@ final class CaffeinateDurationControl: NSView {
         var minutes = Self.minutes(at: position)
         let committedPosition = Self.position(for: committedMinutes)
         if !trackingCell.isTrackingPointer, minutes == committedMinutes, position != committedPosition {
-            // A small native keyboard or VoiceOver adjustment can land in the same rounding interval.
             if committedMinutes == 0 {
                 minutes = 15
             } else if committedMinutes == 15 && position < committedPosition {
@@ -225,7 +222,6 @@ final class CaffeinateDurationControl: NSView {
         slider.setAccessibilityValueDescription(minutes == 0 ? "Off" : "\(minutes) minutes")
     }
 
-    // Reserve one interval for Off, then give each doubling of the duration equal space.
     private static func position(for minutes: Int) -> Double {
         minutes == 0 ? 0 : 1 + log2(Double(minutes) / 15)
     }

@@ -124,11 +124,11 @@ final class ClosedLidSession {
         let count = read(fd, &bytes, bytes.count)
         if count < 0 && (errno == EINTR || errno == EAGAIN) { return }
         if count > 0 {
-            if bytes.prefix(count).contains(65), state == .starting { // A: active
+            if bytes.prefix(count).contains(65), state == .starting {
                 timeout?.cancel()
                 state = .active
             }
-            if bytes.prefix(count).contains(70) { restorationFailed = true } // F: restore failed
+            if bytes.prefix(count).contains(70) { restorationFailed = true }
             return
         }
         closeConnection()
@@ -187,8 +187,6 @@ final class ClosedLidSession {
             .replacingOccurrences(of: "\n", with: "\\n") + "\""
     }
 
-    // EOF releases the session when Upkeep stops or exits.
-    // The boot job covers a power loss before the watchdog can restore sleep.
     private static let watchdog = #"""
     set -eu
     exec 2>/dev/null

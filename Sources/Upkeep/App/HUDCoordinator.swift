@@ -44,7 +44,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
                 self?.hideCleaningHUD()
             }
         }
-        // Evict any initial launch-check catalog slab after 10s so idle menu-bar RSS stays minimal.
         Task(priority: .background) {
             try? await Task.sleep(for: .seconds(10))
             if self.mainWindowController == nil && self.homebrewPanel?.isVisible != true {
@@ -66,8 +65,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
             UpkeepMotion.animateAppKit(duration: 0) { homebrewPanel.animator().alphaValue = 1 }
         }
     }
-
-    // MARK: - Dedicated macOS 27 Native Window (Upkeep)
 
     public func showMainWindow(section: TraySection? = nil, triggerUpdateCheck: Bool = false) {
         hideHomebrewHUD()
@@ -165,8 +162,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
         NSApp.terminate(nil)
     }
 
-    // MARK: - NSWindowDelegate
-
     public func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window == mainWindowController?.window {
@@ -185,7 +180,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
     public func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window == mainWindowController?.window else { return }
-        // Release NSWindow, NSHostingController, Retina backing layers, and transient scan caches.
         window.makeFirstResponder(nil)
         settingsSearch.clear()
         settingsSearchItem = nil
@@ -207,8 +201,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
             malloc_zone_pressure_relief(nil, 0)
         }
     }
-
-    // MARK: - NSToolbarDelegate
 
     func updateSettingsTitle(section: TraySection, resultCount: Int?) {
         guard let window = mainWindowController?.window else { return }
@@ -446,11 +438,8 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
         NSApp.windowsMenu = windowMenu
     }
 
-    // MARK: - Homebrew Floating HUD (Click-Outside Dismissal + Settings Handoff)
-
     public func showHomebrewHUD(initialQuery: String? = nil, initialTab: BrewHUDTab? = nil) {
         IdleMemoryRecovery.shared.cancel()
-        // Pre-warm catalog.bin (~3-5ms) immediately on HUD open so the first keystroke is instant.
         homebrewPrewarmTask?.cancel()
         homebrewPrewarmTask = Task(priority: .userInitiated) { await BrewService.shared.prewarmIfNeeded() }
         homebrewModel.prepareForShow(query: initialQuery ?? "", tab: initialTab)
@@ -483,7 +472,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
 
     public func hideHomebrewHUD() {
         guard let panel = homebrewPanel, let hud = homebrewHUD, hud.isPresented else { return }
-        // Detach ownership before ending editing or closing, which can re-enter window delegates.
         homebrewPanel = nil
         homebrewHUD = nil
         homebrewPrewarmTask?.cancel()
@@ -501,7 +489,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
         panel.close()
         IdleMemoryRecovery.shared.schedule()
 
-        // Reuse the index for quick reopenings, then reclaim it even while Settings remains open.
         Task { await BrewService.shared.scheduleIdleEviction(afterSeconds: 2) }
     }
 
@@ -543,8 +530,6 @@ public final class HUDCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate
             showHomebrewHUD()
         }
     }
-
-    // MARK: - Cleaning Mode Lock HUD
 
     public func showCleaningHUD() {
         IdleMemoryRecovery.shared.cancel()

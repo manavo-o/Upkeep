@@ -157,7 +157,6 @@ public enum CLIExecutor {
                     data = chunk.subdata(in: (chunk.endIndex - limit)..<chunk.endIndex)
                 } else {
                     data.append(chunk)
-                    // Compact in batches so high-volume output doesn't copy the tail for each small read.
                     if data.count > limit * 2 {
                         wasTruncated = true
                         data = data.subdata(in: (data.endIndex - limit)..<data.endIndex)
@@ -190,7 +189,6 @@ public enum CLIExecutor {
         )
     }
 
-    /// Executes a CLI process while streaming ANSI-stripped stdout/stderr lines live as they arrive.
     public static func runStreaming(
         binary: String,
         arguments: [String],
@@ -324,7 +322,6 @@ public enum CLIExecutor {
         let errStream = LineStreamBuffer(onLines: onLines, limit: liveLineLimit)
         let readers = DispatchGroup()
 
-        // Each FileHandle serializes its reads. Finish the command only after both streams reach EOF.
         func drain(_ pipe: Pipe, into accumulator: PipeAccumulator, stream: LineStreamBuffer) {
             readers.enter()
             pipe.fileHandleForReading.readabilityHandler = { handle in
@@ -359,7 +356,6 @@ public enum CLIExecutor {
                 do {
                     try Task.checkCancellation()
                     try process.run()
-                    // Close the parent write ends so that the only open write handles are in the child process.
                     try? stdoutPipe.fileHandleForWriting.close()
                     try? stderrPipe.fileHandleForWriting.close()
                     if Task.isCancelled, process.isRunning { process.terminate() }

@@ -1,6 +1,3 @@
-//! Zero-allocation, SIMD-accelerated (`memchr`/`memchr2`) field-skipping JSON parser for
-//! Homebrew's `formula.json` and `cask.json`.
-
 use memchr::{memchr, memchr2};
 use std::borrow::Cow;
 

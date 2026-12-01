@@ -134,7 +134,6 @@ struct HomebrewSettingsPane: View {
                 }
             }
 
-            // Unified Search & Package Downloader (Same Rust Engine as Floating HUD)
             if BrewService.isInstalled() {
                 UpkeepSettingsSection(
                     "Packages",

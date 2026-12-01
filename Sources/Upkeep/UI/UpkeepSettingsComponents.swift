@@ -1,14 +1,9 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Settings preferences
-
-/// Preference for displaying explanations under settings labels.
 public enum UpkeepSettingsPreferences {
     public static let showDescriptionsKey = "UpkeepShowSettingDescriptions"
 }
-
-// MARK: - Scroll Edge Effect (macOS 26/27 Liquid Glass Soft Edge)
 
 public struct UpkeepSoftTopScrollEdgeModifier: ViewModifier {
     public func body(content: Content) -> some View {
@@ -26,9 +21,6 @@ public extension View {
     }
 }
 
-// MARK: - Unified macOS 27 Button Styles (.glass / .glassProminent with clean fallbacks)
-
-/// Secondary action button style: native `.glass` capsule on macOS 26/27, `.bordered` on earlier macOS.
 public struct UpkeepSecondaryButtonStyle: PrimitiveButtonStyle {
     public func makeBody(configuration: Configuration) -> some View {
         if #available(macOS 26.0, *) {
@@ -43,7 +35,6 @@ public struct UpkeepSecondaryButtonStyle: PrimitiveButtonStyle {
     }
 }
 
-/// Primary action button style: native `.glassProminent` capsule on macOS 26/27, `.borderedProminent` on earlier macOS.
 public struct UpkeepPrimaryButtonStyle: PrimitiveButtonStyle {
     public func makeBody(configuration: Configuration) -> some View {
         if #available(macOS 26.0, *) {
@@ -69,8 +60,6 @@ public extension PrimitiveButtonStyle where Self == UpkeepPrimaryButtonStyle {
         UpkeepPrimaryButtonStyle()
     }
 }
-
-// MARK: - Native Centered Grouped Settings Form Container (Canapé / DockDoor / Handy Rhythm)
 
 public struct UpkeepSettingsFormView<Header: View, Content: View>: View {
     @Environment(\.upkeepSettingsReveal) private var reveal
@@ -114,7 +103,6 @@ public struct UpkeepSettingsFormView<Header: View, Content: View>: View {
                     .upkeepSoftTopScrollEdge()
                     .task(id: reveal) {
                         guard let reveal else { return }
-                        // Allow the new pane's form to mount its row IDs.
                         await Task.yield()
                         guard !Task.isCancelled else { return }
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
@@ -163,8 +151,6 @@ struct UpkeepTaskLabel: View {
     }
 }
 
-// MARK: - Grouped Section with Left-Aligned Footnote Footer (DockDoor / System Settings Pattern)
-
 public struct UpkeepSettingsSection<Content: View>: View {
     let title: String
     var footer: String?
@@ -196,8 +182,6 @@ public struct UpkeepSettingsSection<Content: View>: View {
     }
 }
 
-// MARK: - Handy-Style Inline Info Popover Button
-
 public struct UpkeepInfoButton: View {
     let text: String
     @State private var isPresented = false
@@ -227,8 +211,6 @@ public struct UpkeepInfoButton: View {
     }
 }
 
-// MARK: - Row Icon Badge (Reserved for Hero Cards, Banners & Search Results)
-
 public struct UpkeepSettingsIcon: View {
     let systemName: String
     let color: Color
@@ -254,8 +236,6 @@ public struct UpkeepSettingsIcon: View {
         .accessibilityHidden(true)
     }
 }
-
-// MARK: - Clean Setting Label (Minimalist DockDoor / Handy Typography — No Per-Row Icon Clutter)
 
 public struct UpkeepSettingLabel: View {
     let title: String
@@ -293,8 +273,6 @@ public struct UpkeepSettingLabel: View {
     }
 }
 
-// MARK: - Inline Setting Description & Info Popover (Backward-Compatible Modifier)
-
 public struct UpkeepSettingsAnnotationModifier: ViewModifier {
     let summary: String
     let more: String?
@@ -329,8 +307,6 @@ public extension View {
         modifier(UpkeepSettingsAnnotationModifier(summary: summary, more: more))
     }
 }
-
-// MARK: - Callout Banner (Warning / Info / Active Status — DockDoor / Canapé Pattern)
 
 public struct UpkeepSettingsCallout: View {
     public enum Tone {
@@ -408,8 +384,6 @@ public struct UpkeepSettingsCallout: View {
     }
 }
 
-// MARK: - Minimalist Environment / Permission Status Row
-
 public struct UpkeepStatusRow: View {
     let title: String
     let description: String
@@ -466,8 +440,6 @@ public struct UpkeepStatusRow: View {
     }
 }
 
-// MARK: - Subtle Reset-to-Default Button (DockDoor / Handy Pattern)
-
 public struct UpkeepResetButton: View {
     let isModified: Bool
     let action: () -> Void
@@ -490,8 +462,6 @@ public struct UpkeepResetButton: View {
         .disabled(!isModified)
     }
 }
-
-// MARK: - Authentic macOS Keycap Shortcut Pills
 
 public struct UpkeepKeycapGroup: View {
     let keys: [String]
@@ -518,7 +488,6 @@ public struct UpkeepKeycapGroup: View {
     }
 }
 
-/// A status and its controls share a single surface at the top of a pane.
 struct UpkeepSettingsFeature<Icon: View, Detail: View, Actions: View>: View {
     let title: String
     let tint: Color

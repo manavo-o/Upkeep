@@ -15,13 +15,11 @@ fi
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   TARGET="aarch64-apple-darwin"
-  # Every Apple Silicon Mac supports apple-m1 (ARMv8.4 LSE atomics, dotprod, NEON, M-series scheduling).
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=apple-m1"
 else
   TARGET="x86_64-apple-darwin"
 fi
 
-# Optional Profile-Guided Optimization (UPKEEP_PGO=generate|use, profile dir in UPKEEP_PGO_DIR).
 PGO_DIR="${UPKEEP_PGO_DIR:-/tmp/upkeep-pgo}"
 case "${UPKEEP_PGO:-}" in
   generate)

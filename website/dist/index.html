@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Upkeep brings disk cleanup, app removal, Homebrew, and power controls to your Mac’s menu bar.">
+  <meta name="theme-color" content="#f6f8fc">
+  <meta property="og:title" content="Upkeep — A little upkeep goes a long way.">
+  <meta property="og:description" content="Clean up, manage Homebrew, and keep your Mac awake from one native menu bar app.">
+  <link rel="icon" href="assets/upkeep-icon.png" type="image/png">
+  <title>Upkeep — A little upkeep goes a long way.</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="header wrap">
+    <a class="brand" href="#top"><img src="assets/upkeep-icon.png" width="35" height="35" alt=""> Upkeep</a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#faq">FAQ</a>
+      <a class="nav-download" href="https://github.com/manavo-o/Upkeep/releases/latest">Download</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <h1 id="hero-title">A little upkeep<br>goes a <mark>long way.</mark></h1>
+      <p>Clean up disk space, manage Homebrew, and keep your Mac awake from one native menu bar app.</p>
+      <div class="hero-actions">
+        <a class="button" href="https://github.com/manavo-o/Upkeep/releases/latest"><span class="download-icon" aria-hidden="true"></span>Download for Mac</a>
+        <span class="requirements">macOS 26 or later <span aria-hidden="true">·</span> Apple silicon</span>
+      </div>
+    </section>
+
+    <section class="showcase wrap" aria-label="Interactive Upkeep preview">
+      <div class="scene">
+        <div class="desktop-bar" aria-hidden="true">
+          <div><img src="assets/upkeep-icon.png" width="19" height="19" alt=""> <b>Upkeep</b></div>
+          <div><span>◔</span><span>▰</span><span>9:41 AM</span></div>
+        </div>
+        <div class="app-window">
+          <div class="app-chrome"><div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div><span>Upkeep</span></div>
+          <div class="app-body">
+            <div class="demo-tabs" hidden>
+              <button id="cleaner-tab" type="button" data-demo="cleaner"><span class="tool tool-clean" aria-hidden="true">✧</span>Cleaner</button>
+              <button id="brew-tab" type="button" data-demo="brew"><span class="tool tool-brew" aria-hidden="true">›_</span>Homebrew</button>
+              <button id="awake-tab" type="button" data-demo="awake"><span class="tool tool-awake" aria-hidden="true">◷</span>Caffeinate</button>
+            </div>
+            <div class="demo-panes">
+              <div class="demo-pane" id="cleaner">
+                <div class="pane-heading">
+                  <div><h2>Cleaner</h2><p>Review files before removing them.</p></div>
+                  <div class="sample">Example scan</div>
+                </div>
+                <div class="scan-summary"><strong id="selected-size">2.41 GB</strong><span>selected for cleanup</span></div>
+                <fieldset class="rows scan-rows" disabled>
+                  <legend class="sr-only">Example cleanup categories</legend>
+                  <label class="row"><input type="checkbox" checked data-size="1840"><span>Developer Tools</span><span class="row-meta">1.84 GB</span></label>
+                  <label class="row"><input type="checkbox" checked data-size="460"><span>Browser Caches</span><span class="row-meta">460 MB</span></label>
+                  <label class="row"><input type="checkbox" checked data-size="110"><span>Logs &amp; Diagnostics</span><span class="row-meta">110 MB</span></label>
+                  <label class="row"><input type="checkbox" data-size="300"><span>Old Installers</span><span class="row-meta">300 MB</span></label>
+                </fieldset>
+                <p class="sr-only" id="scan-status" role="status"></p>
+              </div>
+              <div class="demo-pane" id="brew" hidden>
+                <div class="pane-heading">
+                  <div><h2>Homebrew</h2><p>Find formulae and casks in a local catalog.</p></div>
+                  <div class="sample">Sample catalog</div>
+                </div>
+                <label class="brew-search"><span aria-hidden="true">⌕</span><span class="sr-only">Filter example packages</span><input type="search" id="package-search" placeholder="Search packages"></label>
+                <div class="rows" id="package-results">
+                  <div class="row" data-package="ripgrep recursively search directories"><span><b>ripgrep</b><small>Recursively search directories</small></span><span class="row-meta">Formula</span></div>
+                  <div class="row" data-package="rectangle window management"><span><b>rectangle</b><small>Window management</small></span><span class="row-meta">Cask</span></div>
+                  <div class="row" data-package="ffmpeg audio video tools"><span><b>ffmpeg</b><small>Audio and video tools</small></span><span class="row-meta">Formula</span></div>
+                  <div class="row" data-package="jq command-line json processor"><span><b>jq</b><small>Command-line JSON processor</small></span><span class="row-meta">Formula</span></div>
+                </div>
+                <p id="package-empty" hidden>No matching packages.</p>
+                <p class="sr-only" id="search-status" role="status"></p>
+              </div>
+              <div class="demo-pane" id="awake" hidden>
+                <div class="pane-heading">
+                  <div><h2>Caffeinate</h2><p>Keep your Mac awake for a timed session.</p></div>
+                  <div class="sample">Example session</div>
+                </div>
+                <fieldset class="timer-options">
+                  <legend>Duration</legend>
+                  <label><input type="radio" name="duration" value="30" checked><span>30 minutes</span></label>
+                  <label><input type="radio" name="duration" value="60"><span>1 hour</span></label>
+                  <label><input type="radio" name="duration" value="120"><span>2 hours</span></label>
+                </fieldset>
+                <div class="timer-preview">
+                  <div><strong id="timer-value">30:00</strong><span id="timer-label">Ready to start</span></div>
+                  <button type="button" id="timer-button" class="timer-button">Start demo</button>
+                </div>
+                <p class="sr-only" id="timer-status" role="status"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="demo-caption">Interactive product preview</p>
+    </section>
+
+    <section class="features wrap" id="features" aria-labelledby="features-title">
+      <h2 id="features-title">Practical tools for<br>everyday Mac upkeep.</h2>
+      <div class="feature-grid">
+        <article><span class="feature-icon tool-clean" aria-hidden="true">✧</span><h3>Cleaner</h3><p>Find caches, old installers, and build artifacts. See the size of each group and choose which files to remove.</p></article>
+        <article><span class="feature-icon tool-remove" aria-hidden="true">−</span><h3>Uninstaller</h3><p>Review an app and its related files together. Choose which leftovers to remove along with it.</p></article>
+        <article><span class="feature-icon tool-brew" aria-hidden="true">›_</span><h3>Homebrew</h3><p>Search formulae and casks from a floating window. Install or upgrade packages and follow command output in Activity.</p></article>
+        <article><span class="feature-icon tool-awake" aria-hidden="true">◷</span><h3>Caffeinate</h3><p>Keep the Mac awake during a long job, with the option to keep the display on too.</p></article>
+        <article><span class="feature-icon tool-keys" aria-hidden="true">⌨</span><h3>Clean Keys</h3><p>Temporarily lock the keyboard and, optionally, the pointer while you wipe down your MacBook.</p></article>
+      </div>
+    </section>
+
+    <section class="faq wrap" id="faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">Good to know.</h2>
+      <div class="questions">
+        <details>
+          <summary>How do I install Upkeep?</summary>
+          <p>Download the latest ZIP from GitHub Releases, unzip it, and move Upkeep.app to Applications. Launch it, then choose <strong>Open Upkeep…</strong> from its menu bar icon.</p>
+        </details>
+        <details>
+          <summary>Which Macs can run it?</summary>
+          <p>Upkeep supports Apple silicon Macs running macOS 26 or later.</p>
+        </details>
+        <details>
+          <summary>Do I need Homebrew?</summary>
+          <p>Homebrew is optional. Install it if you want to manage packages or remove apps through Homebrew’s cask tools.</p>
+        </details>
+        <details>
+          <summary>What permissions does it use?</summary>
+          <p>Clean Keys uses Accessibility permission to temporarily block input. Removing selected system files can require administrator authorization.</p>
+        </details>
+        <details>
+          <summary>Does Upkeep collect usage data?</summary>
+          <p>Upkeep runs file scans and cached catalog searches on your Mac. It sends no telemetry or analytics. Network requests include GitHub update checks and Homebrew catalog downloads.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="closing wrap" aria-label="Download Upkeep">
+      <img src="assets/upkeep-icon.png" alt="" width="76" height="76" loading="lazy">
+      <h2>Upkeep for Mac</h2>
+      <a class="button" href="https://github.com/manavo-o/Upkeep/releases/latest"><span class="download-icon" aria-hidden="true"></span>Download for Mac</a>
+      <p class="requirements">macOS 26 or later <span aria-hidden="true">·</span> Apple silicon</p>
+    </section>
+  </main>
+
+  <footer class="footer wrap">
+    <a class="brand" href="#top"><img src="assets/upkeep-icon.png" width="29" height="29" alt=""> Upkeep</a>
+    <nav aria-label="Project">
+      <a href="https://github.com/manavo-o/Upkeep/releases">Release notes</a>
+      <a href="https://github.com/manavo-o/Upkeep">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>
