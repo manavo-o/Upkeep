@@ -4,6 +4,8 @@ import CUpkeepCore
 /// Swift bindings for the Rust `upkeep_core` C ABI.
 public enum UpkeepEngine {
 
+    private static let sharedJSONDecoder = JSONDecoder()
+
     /// Decodes a NUL-terminated UTF-8 JSON buffer returned by Rust without intermediate String/Data copies.
     @inline(__always)
     fileprivate static func decodeRustJSON<T: Decodable>(
@@ -12,7 +14,55 @@ public enum UpkeepEngine {
     ) -> T? {
         let length = strlen(rawPtr)
         let data = Data(bytesNoCopy: rawPtr, count: length, deallocator: .none)
-        return try? JSONDecoder().decode(type, from: data)
+        return try? sharedJSONDecoder.decode(type, from: data)
+    }
+
+    /// Zero-JSON decoder for packed binary `UpkeepBinaryBuffer` returned by Rust Brew search / installed FFI.
+    fileprivate static func decodeBrewBinaryBuffer(_ buf: UpkeepBinaryBuffer) -> [BrewPackageItem] {
+        guard let ptr = buf.ptr, buf.len >= 4 else { return [] }
+        let raw = UnsafeRawBufferPointer(start: ptr, count: buf.len)
+        let count = Int(raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
+        var cursor = 4
+        var results: [BrewPackageItem] = []
+        results.reserveCapacity(count)
+
+        @inline(__always)
+        func readString() -> String? {
+            guard cursor + 2 <= buf.len else { return nil }
+            let len = Int(raw.loadUnaligned(fromByteOffset: cursor, as: UInt16.self).littleEndian)
+            cursor += 2
+            guard cursor + len <= buf.len else { return nil }
+            let str: String
+            if len == 0 {
+                str = ""
+            } else {
+                let slice = UnsafeBufferPointer(start: ptr.advanced(by: cursor), count: len)
+                str = String(decoding: slice, as: UTF8.self)
+            }
+            cursor += len
+            return str
+        }
+
+        for _ in 0..<count {
+            guard cursor < buf.len else { break }
+            let flags = ptr[cursor]
+            cursor += 1
+            guard let name = readString(),
+                  let desc = readString(),
+                  let ver = readString(),
+                  let hp = readString() else { break }
+            results.append(BrewPackageItem(
+                name: name,
+                description: desc,
+                version: ver,
+                isCask: (flags & 0x01) != 0,
+                isInstalled: (flags & 0x02) != 0,
+                isOutdated: (flags & 0x04) != 0,
+                isPinned: (flags & 0x08) != 0,
+                homepage: hp
+            ))
+        }
+        return results
     }
 
     /// Parallel Rust scan of Homebrew Cellar, Caskroom, and pinned kegs on disk.
@@ -202,17 +252,15 @@ public enum UpkeepEngine {
             return Int(count)
         }
 
-        /// Returns installed packages (with outdated/pinned/description metadata) from the merged Rust index.
+        /// Returns installed packages (with outdated/pinned/description metadata) via zero-JSON binary FFI.
         public func installedPackages() -> [BrewPackageItem] {
-            guard let ptr, let rawPtr = upkeep_brew_index_installed_json(ptr) else { return [] }
-            defer { upkeep_string_free(rawPtr) }
-            guard let decoded = UpkeepEngine.decodeRustJSON([WireBrewPackage].self, from: rawPtr) else {
-                return []
-            }
-            return decoded.map { $0.toItem() }
+            guard let ptr else { return [] }
+            let buf = upkeep_brew_index_installed_bin(ptr)
+            defer { upkeep_buffer_free(buf) }
+            return UpkeepEngine.decodeBrewBinaryBuffer(buf)
         }
 
-        /// Searches directly inside the Rust index and decodes only the top-N hits into Swift.
+        /// Searches directly inside the Rust index and decodes top-N hits via zero-JSON binary FFI.
         public func searchJSON(
             query: String,
             filterCasks: Bool?,
@@ -231,15 +279,11 @@ public enum UpkeepEngine {
         ) -> [BrewPackageItem] {
             guard let ptr else { return [] }
             let filterMode: Int32 = filterCasks == nil ? -1 : (filterCasks! ? 1 : 0)
-            let rawPtr: UnsafeMutablePointer<CChar>? = query.withCString { qPtr in
-                upkeep_brew_index_search_cancellable_json(ptr, qPtr, UInt32(max(1, limit)), filterMode, installedOnly, token)
+            let buf = query.withCString { qPtr in
+                upkeep_brew_index_search_cancellable_bin(ptr, qPtr, UInt32(max(1, limit)), filterMode, installedOnly, token)
             }
-            guard let rawPtr else { return [] }
-            defer { upkeep_string_free(rawPtr) }
-            guard let decoded = UpkeepEngine.decodeRustJSON([WireBrewPackage].self, from: rawPtr) else {
-                return []
-            }
-            return decoded.map { $0.toItem() }
+            defer { upkeep_buffer_free(buf) }
+            return UpkeepEngine.decodeBrewBinaryBuffer(buf)
         }
 
         private final class SearchCancellation: @unchecked Sendable {

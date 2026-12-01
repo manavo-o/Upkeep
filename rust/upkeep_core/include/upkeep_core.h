@@ -192,6 +192,29 @@ bool upkeep_is_ascii(const char *raw_utf8, uint32_t len);
 /// Parses `mo clean` / `mo clean --dry-run` output (Mole 1.73+) into JSON summary.
 char *upkeep_parse_mole_clean_json(const char *raw_utf8, bool is_dry_run);
 
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} UpkeepBinaryBuffer;
+
+/// Returns all installed packages in a packed binary buffer (zero JSON overhead).
+UpkeepBinaryBuffer upkeep_brew_index_installed_bin(const BrewSearchIndex *ptr);
+
+/// Cancellable search returning packed binary buffer (zero JSON overhead).
+/// Filter mode: -1 = all, 0 = formulae only, 1 = casks only.
+UpkeepBinaryBuffer upkeep_brew_index_search_cancellable_bin(
+    const BrewSearchIndex *ptr,
+    const char *query_utf8,
+    uint32_t limit,
+    int32_t filter_mode,
+    bool installed_only,
+    const BrewSearchCancellation *token
+);
+
+/// Frees a binary buffer returned by upkeep_*_bin functions.
+void upkeep_buffer_free(UpkeepBinaryBuffer buf);
+
 /// Frees any string returned by upkeep_* functions.
 void upkeep_string_free(char *s);
 

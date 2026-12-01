@@ -65,6 +65,7 @@ struct BrewPackageRef<'a> {
     homepage: &'a str,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct StrSpan {
     off: u32,
@@ -76,6 +77,7 @@ const FLAG_INSTALLED: u8 = 1 << 1;
 const FLAG_OUTDATED: u8 = 1 << 2;
 const FLAG_PINNED: u8 = 1 << 3;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct SlabPackage {
     name: StrSpan,
@@ -83,69 +85,287 @@ struct SlabPackage {
     api_ver: StrSpan,
     homepage: StrSpan,
     flags: u8,
+    _pad: [u8; 3],
 }
 
-impl SlabPackage {
+#[repr(C)]
+pub struct UpkeepBinaryBuffer {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl UpkeepBinaryBuffer {
     #[inline]
-    fn is_cask(&self) -> bool {
-        (self.flags & FLAG_CASK) != 0
+    fn from_vec(mut v: Vec<u8>) -> Self {
+        let buf = Self {
+            ptr: v.as_mut_ptr(),
+            len: v.len(),
+            cap: v.capacity(),
+        };
+        std::mem::forget(v);
+        buf
     }
+
     #[inline]
-    fn is_installed(&self) -> bool {
-        (self.flags & FLAG_INSTALLED) != 0
-    }
-    #[inline]
-    fn is_outdated(&self) -> bool {
-        (self.flags & FLAG_OUTDATED) != 0
-    }
-    #[inline]
-    fn is_pinned(&self) -> bool {
-        (self.flags & FLAG_PINNED) != 0
+    fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
     }
 }
 
-/// Contiguous byte-slab catalog: stores all ~15k Homebrew packages in 2 allocations
-/// (`strings` + `entries`) instead of ~90k separate `malloc` chunks, with installed-only
-/// local version overrides in a tiny map.
+/// Computes a 32-bit ASCII character-presence bitmask (bits 0..26 = 'a'..'z', bits 26..32 = digits folded).
+/// Used for L1-resident SoA NEON SIMD pre-filtering before touching `strings` or `nucleo-matcher`.
+#[inline]
+fn ascii_char_mask(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for &b in s.as_bytes() {
+        let lb = b.to_ascii_lowercase();
+        if lb.is_ascii_lowercase() {
+            mask |= 1u32 << (lb - b'a');
+        } else if lb.is_ascii_digit() {
+            mask |= 1u32 << (26 + ((lb - b'0') % 6));
+        }
+    }
+    mask
+}
+
+/// Fast IEEE CRC32 (256-entry compile-time table) for zero-copy `mmap` cache integrity verification.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+}
+
+#[cfg(unix)]
+const PROT_READ: c_int = 0x01;
+#[cfg(unix)]
+const MAP_PRIVATE: c_int = 0x0002;
+
+struct MmapBacking {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+unsafe impl Send for MmapBacking {}
+unsafe impl Sync for MmapBacking {}
+
+impl Drop for MmapBacking {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+/// Contiguous byte-slab catalog with optional zero-copy `mmap` backing, L1-resident SoA ASCII bitmasks
+/// (`name_masks` + `desc_masks`), and a lightweight ~15 KB mutable `flags_overlay` so local Cellar/Caskroom
+/// refreshes never dirty clean file-backed `mmap` pages.
 #[derive(Default)]
 struct BrewCatalogSlab {
-    strings: Vec<u8>,
-    entries: Vec<SlabPackage>,
+    mmap: Option<MmapBacking>,
+    mmap_count: usize,
+    mmap_entries_off: usize,
+    mmap_name_masks_off: usize,
+    mmap_desc_masks_off: usize,
+    mmap_strings_off: usize,
+    mmap_strings_len: usize,
+    owned_strings: Vec<u8>,
+    owned_entries: Vec<SlabPackage>,
+    owned_name_masks: Vec<u32>,
+    owned_desc_masks: Vec<u32>,
+    flags_overlay: Vec<u8>,
     local_versions: HashMap<u32, String>,
 }
 
 impl BrewCatalogSlab {
     fn with_capacity(entry_cap: usize, string_bytes_cap: usize) -> Self {
         Self {
-            strings: Vec::with_capacity(string_bytes_cap),
-            entries: Vec::with_capacity(entry_cap),
+            mmap: None,
+            mmap_count: 0,
+            mmap_entries_off: 0,
+            mmap_name_masks_off: 0,
+            mmap_desc_masks_off: 0,
+            mmap_strings_off: 0,
+            mmap_strings_len: 0,
+            owned_strings: Vec::with_capacity(string_bytes_cap),
+            owned_entries: Vec::with_capacity(entry_cap),
+            owned_name_masks: Vec::with_capacity(entry_cap),
+            owned_desc_masks: Vec::with_capacity(entry_cap),
+            flags_overlay: Vec::with_capacity(entry_cap),
             local_versions: HashMap::new(),
         }
     }
 
     #[inline]
-    fn push_str(&mut self, s: &str) -> StrSpan {
-        if s.is_empty() {
-            return StrSpan { off: 0, len: 0 };
-        }
-        let off = self.strings.len() as u32;
-        self.strings.extend_from_slice(s.as_bytes());
-        StrSpan {
-            off,
-            len: s.len() as u32,
+    fn len(&self) -> usize {
+        self.mmap_count + self.owned_entries.len()
+    }
+
+
+
+    #[inline]
+    fn mmap_bytes(&self) -> &[u8] {
+        match &self.mmap {
+            Some(m) => unsafe { std::slice::from_raw_parts(m.ptr as *const u8, m.len) },
+            None => &[],
         }
     }
 
     #[inline]
-    fn str_of(&self, span: StrSpan) -> &str {
+    fn mmap_entries(&self) -> &[SlabPackage] {
+        if self.mmap_count == 0 {
+            return &[];
+        }
+        let base = self.mmap_bytes().as_ptr();
+        unsafe {
+            std::slice::from_raw_parts(
+                base.add(self.mmap_entries_off) as *const SlabPackage,
+                self.mmap_count,
+            )
+        }
+    }
+
+    #[inline]
+    fn mmap_name_masks(&self) -> &[u32] {
+        if self.mmap_count == 0 {
+            return &[];
+        }
+        let base = self.mmap_bytes().as_ptr();
+        unsafe {
+            std::slice::from_raw_parts(
+                base.add(self.mmap_name_masks_off) as *const u32,
+                self.mmap_count,
+            )
+        }
+    }
+
+    #[inline]
+    fn mmap_desc_masks(&self) -> &[u32] {
+        if self.mmap_count == 0 {
+            return &[];
+        }
+        let base = self.mmap_bytes().as_ptr();
+        unsafe {
+            std::slice::from_raw_parts(
+                base.add(self.mmap_desc_masks_off) as *const u32,
+                self.mmap_count,
+            )
+        }
+    }
+
+    #[inline]
+    fn mmap_strings(&self) -> &[u8] {
+        if self.mmap_strings_len == 0 {
+            return &[];
+        }
+        let bytes = self.mmap_bytes();
+        &bytes[self.mmap_strings_off..self.mmap_strings_off + self.mmap_strings_len]
+    }
+
+    #[inline]
+    fn flags_at(&self, idx: usize) -> u8 {
+        self.flags_overlay[idx]
+    }
+
+    #[inline]
+    fn is_cask_at(&self, idx: usize) -> bool {
+        (self.flags_overlay[idx] & FLAG_CASK) != 0
+    }
+
+    #[inline]
+    fn is_installed_at(&self, idx: usize) -> bool {
+        (self.flags_overlay[idx] & FLAG_INSTALLED) != 0
+    }
+
+
+
+    #[inline]
+    fn entry_at(&self, idx: usize) -> &SlabPackage {
+        if idx < self.mmap_count {
+            &self.mmap_entries()[idx]
+        } else {
+            &self.owned_entries[idx - self.mmap_count]
+        }
+    }
+
+    #[inline]
+    fn str_of_at(&self, idx: usize, span: StrSpan) -> &str {
         if span.len == 0 {
             return "";
         }
         let start = span.off as usize;
         let end = start + span.len as usize;
-        // SAFETY: `self.strings` is only ever populated with valid UTF-8 `&str` bytes in `push_str`.
-        unsafe { std::str::from_utf8_unchecked(&self.strings[start..end]) }
+        let buf = if idx < self.mmap_count {
+            self.mmap_strings()
+        } else {
+            &self.owned_strings
+        };
+        // SAFETY: `owned_strings` is only populated from `&str`, and `mmap_strings` is CRC32-verified cache written from `&str`.
+        unsafe { std::str::from_utf8_unchecked(&buf[start..end]) }
     }
+
+    #[inline]
+    fn name_of(&self, idx: usize) -> &str {
+        let e = self.entry_at(idx);
+        self.str_of_at(idx, e.name)
+    }
+
+    #[inline]
+    fn desc_of(&self, idx: usize) -> &str {
+        let e = self.entry_at(idx);
+        self.str_of_at(idx, e.desc)
+    }
+
+    #[inline]
+    fn api_ver_of(&self, idx: usize) -> &str {
+        let e = self.entry_at(idx);
+        self.str_of_at(idx, e.api_ver)
+    }
+
+
 
     #[inline]
     fn version_of(&self, idx: usize) -> &str {
@@ -154,21 +374,51 @@ impl BrewCatalogSlab {
                 return local_ver.as_str();
             }
         }
-        self.str_of(self.entries[idx].api_ver)
+        self.api_ver_of(idx)
     }
 
     #[inline]
     fn as_wire_ref(&self, idx: usize) -> BrewPackageRef<'_> {
-        let e = &self.entries[idx];
+        let e = self.entry_at(idx);
+        let flags = self.flags_at(idx);
         BrewPackageRef {
-            name: self.str_of(e.name),
-            description: self.str_of(e.desc),
+            name: self.str_of_at(idx, e.name),
+            description: self.str_of_at(idx, e.desc),
             version: self.version_of(idx),
-            is_cask: e.is_cask(),
-            is_installed: e.is_installed(),
-            is_outdated: e.is_outdated(),
-            is_pinned: e.is_pinned(),
-            homepage: self.str_of(e.homepage),
+            is_cask: (flags & FLAG_CASK) != 0,
+            is_installed: (flags & FLAG_INSTALLED) != 0,
+            is_outdated: (flags & FLAG_OUTDATED) != 0,
+            is_pinned: (flags & FLAG_PINNED) != 0,
+            homepage: self.str_of_at(idx, e.homepage),
+        }
+    }
+
+    #[inline]
+    fn write_package_bin(&self, idx: usize, out: &mut Vec<u8>) {
+        let e = self.entry_at(idx);
+        let flags = self.flags_at(idx);
+        let name = self.str_of_at(idx, e.name).as_bytes();
+        let desc = self.str_of_at(idx, e.desc).as_bytes();
+        let ver = self.version_of(idx).as_bytes();
+        let hp = self.str_of_at(idx, e.homepage).as_bytes();
+        out.push(flags);
+        for s in [name, desc, ver, hp] {
+            let n = s.len().min(u16::MAX as usize);
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+            out.extend_from_slice(&s[..n]);
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> StrSpan {
+        if s.is_empty() {
+            return StrSpan { off: 0, len: 0 };
+        }
+        let off = self.owned_strings.len() as u32;
+        self.owned_strings.extend_from_slice(s.as_bytes());
+        StrSpan {
+            off,
+            len: s.len() as u32,
         }
     }
 
@@ -201,14 +451,18 @@ impl BrewCatalogSlab {
         if is_pinned {
             flags |= FLAG_PINNED;
         }
-        let idx = self.entries.len() as u32;
-        self.entries.push(SlabPackage {
+        let idx = self.len() as u32;
+        self.owned_entries.push(SlabPackage {
             name: name_span,
             desc: desc_span,
             api_ver: api_span,
             homepage: hp_span,
-            flags,
+            flags: if is_cask { FLAG_CASK } else { 0 },
+            _pad: [0; 3],
         });
+        self.owned_name_masks.push(ascii_char_mask(name));
+        self.owned_desc_masks.push(ascii_char_mask(desc));
+        self.flags_overlay.push(flags);
         if let Some(lv) = local_ver {
             if !lv.is_empty() && lv != api_ver {
                 self.local_versions.insert(idx, lv);
@@ -231,8 +485,11 @@ impl BrewCatalogSlab {
     }
 
     fn shrink_to_fit(&mut self) {
-        self.strings.shrink_to_fit();
-        self.entries.shrink_to_fit();
+        self.owned_strings.shrink_to_fit();
+        self.owned_entries.shrink_to_fit();
+        self.owned_name_masks.shrink_to_fit();
+        self.owned_desc_masks.shrink_to_fit();
+        self.flags_overlay.shrink_to_fit();
         self.local_versions.shrink_to_fit();
     }
 }
@@ -487,7 +744,7 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     find_ascii_case_insensitive(haystack, needle).is_some()
 }
 
-// MARK: - macOS getattrlistbulk APFS-Accurate Directory Sizing (Scoped Scratch, Zero Nested Rayon)
+// MARK: - macOS getattrlistbulk APFS-Accurate Directory Sizing (Scoped Scratch, Work-Stealing)
 
 #[cfg(target_os = "macos")]
 mod macos_bulk {
@@ -503,6 +760,9 @@ mod macos_bulk {
     const ATTR_CMN_NAME: u32 = 0x0000_0001;
     const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
     const ATTR_CMN_OBJID: u32 = 0x0000_0020;
+    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+
+    const ATTR_DIR_ENTRYCOUNT: u32 = 0x0000_0002;
 
     const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
     const ATTR_FILE_TOTALSIZE: u32 = 0x0000_0002;
@@ -546,6 +806,13 @@ mod macos_bulk {
         objid: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
     extern "C" {
         fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
         fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -566,7 +833,7 @@ mod macos_bulk {
         child_offsets: Vec<usize>,
     }
 
-    /// Scoped per-worker scratch buffers (64 KB bulk buffer + reusable DFS arena).
+    /// Scoped per-worker scratch buffers (128 KB bulk buffer + reusable DFS arena).
     /// Allocated via `map_init` and automatically freed when the scan ends — zero permanent TLS RSS.
     pub(crate) struct BulkScratch {
         buf: Vec<u8>,
@@ -577,7 +844,7 @@ mod macos_bulk {
     impl BulkScratch {
         pub(crate) fn new() -> Self {
             Self {
-                buf: vec![0u8; 64 * 1024],
+                buf: vec![0u8; 128 * 1024],
                 path_buf: Vec::with_capacity(512),
                 arena: DfsArena {
                     path_bytes: Vec::with_capacity(512),
@@ -626,6 +893,7 @@ mod macos_bulk {
     }
 
     /// Shared lock-free `getattrlistbulk` parser for an open directory FD.
+    /// Requests `ATTR_DIR_ENTRYCOUNT` so empty subdirectories are skipped without `openat`/`close`.
     fn parse_fd_bulk<F>(fd: c_int, buf: &mut [u8], acc: &mut SizeAcc, mut on_dir: F)
     where
         F: FnMut(&[u8]),
@@ -638,7 +906,7 @@ mod macos_bulk {
                 | ATTR_CMN_OBJTYPE
                 | ATTR_CMN_OBJID,
             volattr: 0,
-            dirattr: 0,
+            dirattr: ATTR_DIR_ENTRYCOUNT,
             fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE,
             forkattr: 0,
         };
@@ -720,8 +988,24 @@ mod macos_bulk {
                     }
                 }
 
+                // dirattr is packed strictly after commonattr and before fileattr.
+                let mut dir_entry_count: Option<u32> = None;
+                if returned.dirattr & ATTR_DIR_ENTRYCOUNT != 0 {
+                    if field + 4 <= entry.len() {
+                        dir_entry_count = Some(u32::from_ne_bytes(
+                            entry[field..field + 4].try_into().unwrap(),
+                        ));
+                        field += 4;
+                    }
+                }
+
                 if obj_type == VDIR {
-                    if !name_bytes.is_empty() && name_bytes != b"." && name_bytes != b".." {
+                    // Skip empty subdirectories immediately (saves openat + getattrlistbulk + close).
+                    if dir_entry_count != Some(0)
+                        && !name_bytes.is_empty()
+                        && name_bytes != b"."
+                        && name_bytes != b".."
+                    {
                         on_dir(name_bytes);
                     }
                 } else if obj_type == VREG {
@@ -763,6 +1047,89 @@ mod macos_bulk {
                 offset += entry_len;
             }
         }
+    }
+
+    /// Fast bulk staleness check for direct children (up to 64 entries) using a single
+    /// `getattrlistbulk(ATTR_CMN_MODTIME)` syscall instead of up to 64 `lstat` calls.
+    /// Returns `Some(true)` if all checked children have `mtime <= cutoff_secs`, `Some(false)`
+    /// if any child is newer, or `None` if `path` could not be opened as a directory.
+    pub(crate) fn is_dir_children_stale_bulk(path: &Path, cutoff_secs: i64) -> Option<bool> {
+        let mut path_buf = Vec::with_capacity(path.as_os_str().len() + 1);
+        path_buf.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        path_buf.push(0);
+
+        let fd = unsafe {
+            open(
+                path_buf.as_ptr() as *const c_char,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+
+        let mut attrlist = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_MODTIME,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut buf = [0u8; 4096];
+        let mut checked = 0usize;
+        let mut stale = true;
+
+        'outer: while checked < 64 {
+            let count = unsafe {
+                getattrlistbulk(
+                    fd,
+                    &mut attrlist,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if count <= 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..count {
+                if checked >= 64 || offset + 4 > buf.len() {
+                    break 'outer;
+                }
+                let entry_len =
+                    u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+                if entry_len == 0 || offset + entry_len > buf.len() {
+                    break 'outer;
+                }
+                let entry = &buf[offset..offset + entry_len];
+                let mut field = 4usize;
+                if field + std::mem::size_of::<AttributeSet>() <= entry.len() {
+                    let returned: AttributeSet = unsafe {
+                        std::ptr::read_unaligned(entry.as_ptr().add(field) as *const AttributeSet)
+                    };
+                    field += std::mem::size_of::<AttributeSet>();
+                    if returned.commonattr & ATTR_CMN_MODTIME != 0
+                        && field + std::mem::size_of::<Timespec>() <= entry.len()
+                    {
+                        let ts: Timespec = unsafe {
+                            std::ptr::read_unaligned(entry.as_ptr().add(field) as *const Timespec)
+                        };
+                        if ts.tv_sec > cutoff_secs {
+                            stale = false;
+                            break 'outer;
+                        }
+                    }
+                }
+                checked += 1;
+                offset += entry_len;
+            }
+        }
+
+        unsafe { close(fd) };
+        Some(stale)
     }
 
     fn read_single_dir_bulk(
@@ -952,10 +1319,36 @@ mod macos_bulk {
         Some(acc)
     }
 
-    /// Serial `getattrlistbulk` DFS using a caller-owned scoped `BulkScratch`.
-    /// Intended for callers already parallelizing across multiple targets via Rayon (zero nested parallelism).
+    /// Work-stealing `getattrlistbulk` walker using a caller-owned scoped `BulkScratch`.
+    /// Stays serial for small/medium directories; fans wide roots (>= 8 subdirs) onto the shared
+    /// bounded `worker_pool()` so idle workers steal work from skewed giant trees (e.g. DerivedData, Xcode).
     pub fn calculate_dir_size_bulk_serial(path: &Path, scratch: &mut BulkScratch) -> Option<u64> {
-        walk_subtree_dfs(path, scratch).map(SizeAcc::finalize)
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut own = read_single_dir_bulk(path, true, scratch, &mut subdirs)?;
+        if subdirs.is_empty() {
+            return Some(own.finalize());
+        }
+        if subdirs.len() < 8 {
+            for sub in &subdirs {
+                if let Some(sub_acc) = walk_subtree_dfs(sub, scratch) {
+                    own.merge(sub_acc);
+                }
+            }
+            return Some(own.finalize());
+        }
+        let children = worker_pool().install(|| {
+            subdirs
+                .into_par_iter()
+                .map_init(BulkScratch::new, |sub_scratch, sub| {
+                    walk_subtree_dfs(&sub, sub_scratch).unwrap_or_default()
+                })
+                .reduce(SizeAcc::default, |mut a, b| {
+                    a.merge(b);
+                    a
+                })
+        });
+        own.merge(children);
+        Some(own.finalize())
     }
 
     /// Single-root parallel `getattrlistbulk` walker using the bounded worker pool and scoped scratch.
@@ -993,7 +1386,7 @@ mod macos_bulk {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos_bulk::BulkScratch;
+pub(crate) use macos_bulk::{is_dir_children_stale_bulk, BulkScratch};
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct BulkScratch;
@@ -1003,6 +1396,11 @@ impl BulkScratch {
     pub(crate) fn new() -> Self {
         Self
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_dir_children_stale_bulk(_path: &Path, _cutoff_secs: i64) -> Option<bool> {
+    None
 }
 
 fn calculate_dir_size_fallback(path: &Path, seen_inodes: &mut HashSet<(u64, u64)>) -> u64 {
@@ -1031,11 +1429,18 @@ fn calculate_dir_size_fallback(path: &Path, seen_inodes: &mut HashSet<(u64, u64)
     total
 }
 
-/// Accurate physical disk size using a scoped `BulkScratch` (zero nested Rayon, zero permanent TLS).
+/// Accurate physical disk size using `open`-first (skips redundant `lstat` for directories)
+/// and a scoped `BulkScratch` with work-stealing on wide trees.
 pub(crate) fn calculate_path_size_accurate_with_scratch(
     path: &Path,
     #[allow(unused_variables)] scratch: &mut BulkScratch,
 ) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(size) = macos_bulk::calculate_dir_size_bulk_serial(path, scratch) {
+            return size;
+        }
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -1047,12 +1452,6 @@ pub(crate) fn calculate_path_size_accurate_with_scratch(
         return if disk_bytes > 0 { disk_bytes } else { meta.len() };
     }
     if meta.is_dir() {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(size) = macos_bulk::calculate_dir_size_bulk_serial(path, scratch) {
-                return size;
-            }
-        }
         let mut seen = HashSet::new();
         return calculate_dir_size_fallback(path, &mut seen);
     }
@@ -1060,6 +1459,12 @@ pub(crate) fn calculate_path_size_accurate_with_scratch(
 }
 
 pub(crate) fn calculate_path_size_accurate(path: &Path) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(size) = macos_bulk::calculate_dir_size_bulk(path) {
+            return size;
+        }
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -1071,12 +1476,6 @@ pub(crate) fn calculate_path_size_accurate(path: &Path) -> u64 {
         return if disk_bytes > 0 { disk_bytes } else { meta.len() };
     }
     if meta.is_dir() {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(size) = macos_bulk::calculate_dir_size_bulk(path) {
-                return size;
-            }
-        }
         let mut seen = HashSet::new();
         return calculate_dir_size_fallback(path, &mut seen);
     }
@@ -1234,18 +1633,15 @@ impl<'de, 'a> DeserializeSeed<'de> for CaskStreamSeed<'a> {
 
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_new() -> *mut BrewSearchIndex {
-    let result = std::panic::catch_unwind(|| {
-        Box::into_raw(Box::new(BrewSearchIndex {
-            slab: RwLock::new(BrewCatalogSlab::default()),
-        }))
-    });
-    result.unwrap_or(std::ptr::null_mut())
+    Box::into_raw(Box::new(BrewSearchIndex {
+        slab: RwLock::new(BrewCatalogSlab::default()),
+    }))
 }
 
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_free(ptr: *mut BrewSearchIndex) {
     if !ptr.is_null() {
-        let _ = std::panic::catch_unwind(|| unsafe { drop(Box::from_raw(ptr)) });
+        unsafe { drop(Box::from_raw(ptr)) };
     }
 }
 
@@ -1260,16 +1656,14 @@ pub extern "C" fn upkeep_brew_index_clear(ptr: *mut BrewSearchIndex) {
     if ptr.is_null() {
         return;
     }
-    let _ = std::panic::catch_unwind(|| {
-        let index = unsafe { &*ptr };
-        if let Ok(mut guard) = index.slab.write() {
-            *guard = BrewCatalogSlab::default();
-        }
-        #[cfg(target_os = "macos")]
-        unsafe {
-            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-        }
-    });
+    let index = unsafe { &*ptr };
+    if let Ok(mut guard) = index.slab.write() {
+        *guard = BrewCatalogSlab::default();
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
 }
 
 #[no_mangle]
@@ -1278,11 +1672,7 @@ pub extern "C" fn upkeep_brew_index_count(ptr: *const BrewSearchIndex) -> u32 {
         return 0;
     }
     let index = unsafe { &*ptr };
-    index
-        .slab
-        .read()
-        .map(|g| g.entries.len() as u32)
-        .unwrap_or(0)
+    index.slab.read().map(|g| g.len() as u32).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -1290,27 +1680,24 @@ pub extern "C" fn upkeep_brew_index_load_json(
     ptr: *mut BrewSearchIndex,
     json_utf8: *const c_char,
 ) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() || json_utf8.is_null() {
-            return 0;
-        }
-        let index = unsafe { &*ptr };
-        let json = cstr_to_str(json_utf8);
-        let Ok(parsed) = serde_json::from_str::<Vec<BrewPackage>>(json) else {
-            return 0;
-        };
-        let mut slab = BrewCatalogSlab::with_capacity(parsed.len(), parsed.len() * 80);
-        for pkg in parsed {
-            slab.push_local_only(pkg);
-        }
-        slab.shrink_to_fit();
-        let count = slab.entries.len() as u32;
-        if let Ok(mut guard) = index.slab.write() {
-            *guard = slab;
-        }
-        count
-    });
-    result.unwrap_or(0)
+    if ptr.is_null() || json_utf8.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let json = cstr_to_str(json_utf8);
+    let Ok(parsed) = serde_json::from_str::<Vec<BrewPackage>>(json) else {
+        return 0;
+    };
+    let mut slab = BrewCatalogSlab::with_capacity(parsed.len(), parsed.len() * 80);
+    for pkg in parsed {
+        slab.push_local_only(pkg);
+    }
+    slab.shrink_to_fit();
+    let count = slab.len() as u32;
+    if let Ok(mut guard) = index.slab.write() {
+        *guard = slab;
+    }
+    count
 }
 
 fn split_installed_maps(
@@ -1370,7 +1757,7 @@ fn load_api_readers_internal<R1: Read, R2: Read>(
     }
 
     slab.shrink_to_fit();
-    let count = slab.entries.len() as u32;
+    let count = slab.len() as u32;
     if let Ok(mut guard) = index.slab.write() {
         *guard = slab;
     }
@@ -1405,33 +1792,30 @@ pub extern "C" fn upkeep_brew_index_load_api_files(
     casks_path_utf8: *const c_char,
     prefix_utf8: *const c_char,
 ) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
-            return 0;
-        }
-        let index = unsafe { &*ptr };
-        let f_path = cstr_to_str(formulae_path_utf8);
-        let c_path = cstr_to_str(casks_path_utf8);
-        let prefix = cstr_to_str(prefix_utf8);
+    if ptr.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let f_path = cstr_to_str(formulae_path_utf8);
+    let c_path = cstr_to_str(casks_path_utf8);
+    let prefix = cstr_to_str(prefix_utf8);
 
-        let f_reader = if f_path.is_empty() {
-            None
-        } else {
-            File::open(f_path)
-                .ok()
-                .map(|f| BufReader::with_capacity(64 * 1024, f))
-        };
-        let c_reader = if c_path.is_empty() {
-            None
-        } else {
-            File::open(c_path)
-                .ok()
-                .map(|f| BufReader::with_capacity(64 * 1024, f))
-        };
+    let f_reader = if f_path.is_empty() {
+        None
+    } else {
+        File::open(f_path)
+            .ok()
+            .map(|f| BufReader::with_capacity(64 * 1024, f))
+    };
+    let c_reader = if c_path.is_empty() {
+        None
+    } else {
+        File::open(c_path)
+            .ok()
+            .map(|f| BufReader::with_capacity(64 * 1024, f))
+    };
 
-        load_api_readers_internal(index, f_reader, c_reader, prefix)
-    });
-    result.unwrap_or(0)
+    load_api_readers_internal(index, f_reader, c_reader, prefix)
 }
 
 /// Zero-copy raw byte slice loader for Homebrew `formula.json` and `cask.json`.
@@ -1444,25 +1828,22 @@ pub extern "C" fn upkeep_brew_index_load_api_bytes(
     casks_len: usize,
     prefix_utf8: *const c_char,
 ) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
-            return 0;
-        }
-        let index = unsafe { &*ptr };
-        let f_slice = if formulae_bytes.is_null() || formulae_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(formulae_bytes, formulae_len) }
-        };
-        let c_slice = if casks_bytes.is_null() || casks_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(casks_bytes, casks_len) }
-        };
-        let prefix = cstr_to_str(prefix_utf8);
-        load_api_slices_internal(index, f_slice, c_slice, prefix)
-    });
-    result.unwrap_or(0)
+    if ptr.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let f_slice = if formulae_bytes.is_null() || formulae_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(formulae_bytes, formulae_len) }
+    };
+    let c_slice = if casks_bytes.is_null() || casks_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(casks_bytes, casks_len) }
+    };
+    let prefix = cstr_to_str(prefix_utf8);
+    load_api_slices_internal(index, f_slice, c_slice, prefix)
 }
 
 #[no_mangle]
@@ -1472,63 +1853,107 @@ pub extern "C" fn upkeep_brew_index_load_api_json(
     casks_json_utf8: *const c_char,
     prefix_utf8: *const c_char,
 ) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
-            return 0;
-        }
-        let index = unsafe { &*ptr };
-        let f_bytes = cstr_to_str(formulae_json_utf8).as_bytes();
-        let c_bytes = cstr_to_str(casks_json_utf8).as_bytes();
-        let prefix = cstr_to_str(prefix_utf8);
-        load_api_slices_internal(index, f_bytes, c_bytes, prefix)
-    });
-    result.unwrap_or(0)
+    if ptr.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let f_bytes = cstr_to_str(formulae_json_utf8).as_bytes();
+    let c_bytes = cstr_to_str(casks_json_utf8).as_bytes();
+    let prefix = cstr_to_str(prefix_utf8);
+    load_api_slices_internal(index, f_bytes, c_bytes, prefix)
 }
 
 const BREW_CACHE_MAGIC: &[u8; 4] = b"UKBC";
-const BREW_CACHE_VERSION: u32 = 1;
-
-#[inline]
-fn write_len_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-#[inline]
-fn read_len_str<'a>(data: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
-    if *cursor + 4 > data.len() {
-        return None;
-    }
-    let len = u32::from_le_bytes(data[*cursor..*cursor + 4].try_into().ok()?) as usize;
-    *cursor += 4;
-    if *cursor + len > data.len() {
-        return None;
-    }
-    let s = std::str::from_utf8(&data[*cursor..*cursor + len]).ok()?;
-    *cursor += len;
-    Some(s)
-}
+const BREW_CACHE_VERSION: u32 = 2;
+const BREW_CACHE_HEADER_LEN: usize = 32;
 
 fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> bool {
     let Ok(guard) = index.slab.read() else {
         return false;
     };
-    if guard.entries.is_empty() {
+    let total_entries = guard.len();
+    if total_entries == 0 {
         return false;
     }
-    let mut buf = Vec::with_capacity(guard.strings.len() + guard.entries.len() * 17 + 12);
-    buf.extend_from_slice(BREW_CACHE_MAGIC);
-    buf.extend_from_slice(&BREW_CACHE_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(guard.entries.len() as u32).to_le_bytes());
-    for entry in &guard.entries {
-        let flags: u8 = if entry.is_cask() { 1 } else { 0 };
-        buf.push(flags);
-        write_len_str(&mut buf, guard.str_of(entry.name));
-        write_len_str(&mut buf, guard.str_of(entry.desc));
-        write_len_str(&mut buf, guard.str_of(entry.api_ver));
-        write_len_str(&mut buf, guard.str_of(entry.homepage));
+
+    let entry_bytes = total_entries * std::mem::size_of::<SlabPackage>();
+    let mask_bytes = total_entries * std::mem::size_of::<u32>();
+    let mmap_str_len = guard.mmap_strings_len;
+    let total_str_len = mmap_str_len + guard.owned_strings.len();
+    let total_len = BREW_CACHE_HEADER_LEN + entry_bytes + mask_bytes * 2 + total_str_len;
+
+    let mut buf = Vec::with_capacity(total_len);
+    buf.resize(BREW_CACHE_HEADER_LEN, 0);
+
+    // Section 1: #[repr(C)] SlabPackage array (with rebased owned string offsets)
+    for e in guard.mmap_entries() {
+        let mut copy = *e;
+        copy.flags &= FLAG_CASK;
+        copy._pad = [0; 3];
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                (&copy as *const SlabPackage) as *const u8,
+                std::mem::size_of::<SlabPackage>(),
+            )
+        };
+        buf.extend_from_slice(raw);
     }
+    let rebase = mmap_str_len as u32;
+    for e in &guard.owned_entries {
+        let shift = |s: StrSpan| -> StrSpan {
+            if s.len == 0 {
+                StrSpan { off: 0, len: 0 }
+            } else {
+                StrSpan {
+                    off: s.off + rebase,
+                    len: s.len,
+                }
+            }
+        };
+        let copy = SlabPackage {
+            name: shift(e.name),
+            desc: shift(e.desc),
+            api_ver: shift(e.api_ver),
+            homepage: shift(e.homepage),
+            flags: e.flags & FLAG_CASK,
+            _pad: [0; 3],
+        };
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                (&copy as *const SlabPackage) as *const u8,
+                std::mem::size_of::<SlabPackage>(),
+            )
+        };
+        buf.extend_from_slice(raw);
+    }
+
+    // Section 2: SoA name_masks
+    for &m in guard.mmap_name_masks() {
+        buf.extend_from_slice(&m.to_ne_bytes());
+    }
+    for &m in &guard.owned_name_masks {
+        buf.extend_from_slice(&m.to_ne_bytes());
+    }
+
+    // Section 3: SoA desc_masks
+    for &m in guard.mmap_desc_masks() {
+        buf.extend_from_slice(&m.to_ne_bytes());
+    }
+    for &m in &guard.owned_desc_masks {
+        buf.extend_from_slice(&m.to_ne_bytes());
+    }
+
+    // Section 4: Flat UTF-8 strings blob
+    buf.extend_from_slice(guard.mmap_strings());
+    buf.extend_from_slice(&guard.owned_strings);
+
+    let crc = crc32_ieee(&buf[BREW_CACHE_HEADER_LEN..]);
+    buf[0..4].copy_from_slice(BREW_CACHE_MAGIC);
+    buf[4..8].copy_from_slice(&BREW_CACHE_VERSION.to_le_bytes());
+    buf[8..12].copy_from_slice(&(total_entries as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&(total_str_len as u32).to_le_bytes());
+    buf[16..20].copy_from_slice(&crc.to_le_bytes());
+
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -1539,363 +1964,464 @@ fn save_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path) -> boo
     fs::rename(&tmp_path, cache_path).is_ok()
 }
 
-fn load_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path, prefix: &str) -> u32 {
-    let (raw_res, installed) = worker_pool().install(|| {
-        rayon::join(|| fs::read(cache_path), || scan_brew_dirs_internal(prefix))
-    });
-    let Ok(data) = raw_res else {
-        return 0;
+#[cfg(unix)]
+fn mmap_readonly_file(path: &Path) -> Option<MmapBacking> {
+    use std::os::unix::io::AsRawFd;
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len < BREW_CACHE_HEADER_LEN {
+        return None;
+    }
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ,
+            MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
     };
-    if data.len() < 12 || &data[0..4] != BREW_CACHE_MAGIC {
+    if ptr.is_null() || (ptr as isize) == -1 {
+        return None;
+    }
+    Some(MmapBacking { ptr, len })
+}
+
+fn load_binary_cache_internal(index: &BrewSearchIndex, cache_path: &Path, prefix: &str) -> u32 {
+    #[cfg(not(unix))]
+    {
+        let _ = (index, cache_path, prefix);
         return 0;
     }
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if version != BREW_CACHE_VERSION {
-        return 0;
-    }
-    let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    let mut cursor = 12usize;
 
-    let (mut installed_formulae, mut installed_casks) = split_installed_maps(installed);
-
-    let est_string_bytes = data.len().saturating_sub(count.saturating_mul(17));
-    let mut slab = BrewCatalogSlab::with_capacity(count + 32, est_string_bytes);
-    for _ in 0..count {
-        if cursor >= data.len() {
-            return 0;
-        }
-        let flags = data[cursor];
-        cursor += 1;
-        let is_cask = (flags & 1) != 0;
-        let Some(name_str) = read_len_str(&data, &mut cursor) else {
+    #[cfg(unix)]
+    {
+        let (mmap_opt, installed) = worker_pool().install(|| {
+            rayon::join(
+                || mmap_readonly_file(cache_path),
+                || scan_brew_dirs_internal(prefix),
+            )
+        });
+        let Some(backing) = mmap_opt else {
             return 0;
         };
-        let Some(desc_str) = read_len_str(&data, &mut cursor) else {
-            return 0;
-        };
-        let Some(api_ver_str) = read_len_str(&data, &mut cursor) else {
-            return 0;
-        };
-        let Some(homepage_str) = read_len_str(&data, &mut cursor) else {
-            return 0;
-        };
-
-        let local = if is_cask {
-            installed_casks.remove(name_str)
-        } else {
-            installed_formulae.remove(name_str)
-        };
-
-        let (local_ver, is_installed, is_outdated, is_pinned) = if let Some(loc) = local {
-            let outdated = if is_cask {
-                !loc.version.is_empty()
-                    && !api_ver_str.is_empty()
-                    && api_ver_str != "latest"
-                    && loc.version != "latest"
-                    && api_ver_str != loc.version
-                    && cmp_versions_natural(api_ver_str, &loc.version) == Ordering::Greater
-            } else {
-                !loc.is_pinned
-                    && !loc.version.is_empty()
-                    && !api_ver_str.is_empty()
-                    && cmp_versions_natural(api_ver_str, &loc.version) == Ordering::Greater
-            };
-            (Some(loc.version), true, outdated, loc.is_pinned)
-        } else {
-            (None, false, false, false)
-        };
-
-        slab.push_package(
-            name_str,
-            desc_str,
-            api_ver_str,
-            homepage_str,
-            local_ver,
-            is_cask,
-            is_installed,
-            is_outdated,
-            is_pinned,
-        );
-    }
-
-    for (_, pkg) in installed_formulae {
-        slab.push_local_only(pkg);
-    }
-    for (_, pkg) in installed_casks {
-        slab.push_local_only(pkg);
-    }
-
-    slab.shrink_to_fit();
-    let loaded = slab.entries.len() as u32;
-    if let Ok(mut guard) = index.slab.write() {
-        *guard = slab;
-    }
-    loaded
-}
-
-/// Loads a compact binary Homebrew catalog cache from disk (<5ms) into the contiguous slab
-/// and merges local Cellar/Caskroom state in parallel.
-#[no_mangle]
-pub extern "C" fn upkeep_brew_index_load_binary_cache(
-    ptr: *mut BrewSearchIndex,
-    cache_path_utf8: *const c_char,
-    prefix_utf8: *const c_char,
-) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() || cache_path_utf8.is_null() {
+        let data = unsafe { std::slice::from_raw_parts(backing.ptr as *const u8, backing.len) };
+        if data.len() < BREW_CACHE_HEADER_LEN || &data[0..4] != BREW_CACHE_MAGIC {
             return 0;
         }
-        let index = unsafe { &*ptr };
-        let cache_path = cstr_to_str(cache_path_utf8);
-        if cache_path.is_empty() {
+        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        if version != BREW_CACHE_VERSION {
             return 0;
         }
-        let prefix = cstr_to_str(prefix_utf8);
-        load_binary_cache_internal(index, Path::new(cache_path), prefix)
-    });
-    result.unwrap_or(0)
-}
+        let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let strings_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(data[16..20].try_into().unwrap());
 
-/// Persists the current Homebrew catalog index to a compact binary cache file atomically.
-#[no_mangle]
-pub extern "C" fn upkeep_brew_index_save_binary_cache(
-    ptr: *const BrewSearchIndex,
-    cache_path_utf8: *const c_char,
-) -> bool {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() || cache_path_utf8.is_null() {
-            return false;
-        }
-        let index = unsafe { &*ptr };
-        let cache_path = cstr_to_str(cache_path_utf8);
-        if cache_path.is_empty() {
-            return false;
-        }
-        save_binary_cache_internal(index, Path::new(cache_path))
-    });
-    result.unwrap_or(false)
-}
-
-/// Refreshes only local Cellar/Caskroom/pinned state in-place (~5ms) without re-parsing API JSON.
-#[no_mangle]
-pub extern "C" fn upkeep_brew_index_refresh_local(
-    ptr: *mut BrewSearchIndex,
-    prefix_utf8: *const c_char,
-) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
+        let Some(entries_bytes) = count.checked_mul(std::mem::size_of::<SlabPackage>()) else {
+            return 0;
+        };
+        let Some(masks_bytes) = count.checked_mul(std::mem::size_of::<u32>()) else {
+            return 0;
+        };
+        let entries_off = BREW_CACHE_HEADER_LEN;
+        let Some(name_masks_off) = entries_off.checked_add(entries_bytes) else {
+            return 0;
+        };
+        let Some(desc_masks_off) = name_masks_off.checked_add(masks_bytes) else {
+            return 0;
+        };
+        let Some(strings_off) = desc_masks_off.checked_add(masks_bytes) else {
+            return 0;
+        };
+        let Some(expected_len) = strings_off.checked_add(strings_len) else {
+            return 0;
+        };
+        if data.len() != expected_len {
             return 0;
         }
-        let index = unsafe { &*ptr };
-        let prefix = cstr_to_str(prefix_utf8);
-        let installed = scan_brew_dirs_internal(prefix);
+        if crc32_ieee(&data[BREW_CACHE_HEADER_LEN..]) != expected_crc {
+            return 0;
+        }
+
+        // Validate all string spans are within bounds so str_of_at is guaranteed memory-safe.
+        let entries = unsafe {
+            std::slice::from_raw_parts(data.as_ptr().add(entries_off) as *const SlabPackage, count)
+        };
+        let span_ok = |s: StrSpan| -> bool {
+            (s.off as usize)
+                .checked_add(s.len as usize)
+                .is_some_and(|end| end <= strings_len)
+        };
+        for e in entries {
+            if !span_ok(e.name) || !span_ok(e.desc) || !span_ok(e.api_ver) || !span_ok(e.homepage) {
+                return 0;
+            }
+        }
+
         let (mut installed_formulae, mut installed_casks) = split_installed_maps(installed);
+        let mut flags_overlay = Vec::with_capacity(count + 32);
+        let mut local_versions = HashMap::new();
+        let strings_slice = &data[strings_off..strings_off + strings_len];
 
-        let Ok(mut guard) = index.slab.write() else {
-            return 0;
-        };
-
-        guard.local_versions.clear();
-        let mut installed_count: u32 = 0;
-        let len = guard.entries.len();
-
-        for i in 0..len {
-            let is_cask = guard.entries[i].is_cask();
-            let name_span = guard.entries[i].name;
-            let api_span = guard.entries[i].api_ver;
-
-            let local = {
-                let name = guard.str_of(name_span);
-                if is_cask {
-                    installed_casks.remove(name)
-                } else {
-                    installed_formulae.remove(name)
+        for (i, e) in entries.iter().enumerate() {
+            let is_cask = (e.flags & FLAG_CASK) != 0;
+            let name_str = if e.name.len == 0 {
+                ""
+            } else {
+                unsafe {
+                    std::str::from_utf8_unchecked(
+                        &strings_slice[e.name.off as usize..(e.name.off + e.name.len) as usize],
+                    )
+                }
+            };
+            let api_ver_str = if e.api_ver.len == 0 {
+                ""
+            } else {
+                unsafe {
+                    std::str::from_utf8_unchecked(
+                        &strings_slice
+                            [e.api_ver.off as usize..(e.api_ver.off + e.api_ver.len) as usize],
+                    )
                 }
             };
 
+            let local = if is_cask {
+                installed_casks.remove(name_str)
+            } else {
+                installed_formulae.remove(name_str)
+            };
+
+            let mut flags = if is_cask { FLAG_CASK } else { 0 };
             if let Some(loc) = local {
-                installed_count += 1;
-                let api_ver = guard.str_of(api_span);
+                flags |= FLAG_INSTALLED;
                 let outdated = if is_cask {
                     !loc.version.is_empty()
-                        && !api_ver.is_empty()
-                        && api_ver != "latest"
+                        && !api_ver_str.is_empty()
+                        && api_ver_str != "latest"
                         && loc.version != "latest"
-                        && api_ver != loc.version
-                        && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater
+                        && api_ver_str != loc.version
+                        && cmp_versions_natural(api_ver_str, &loc.version) == Ordering::Greater
                 } else {
                     !loc.is_pinned
                         && !loc.version.is_empty()
-                        && !api_ver.is_empty()
-                        && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater
+                        && !api_ver_str.is_empty()
+                        && cmp_versions_natural(api_ver_str, &loc.version) == Ordering::Greater
                 };
-                let mut flags = if is_cask { FLAG_CASK } else { 0 } | FLAG_INSTALLED;
                 if outdated {
                     flags |= FLAG_OUTDATED;
                 }
                 if loc.is_pinned {
                     flags |= FLAG_PINNED;
                 }
-                let diff_ver = !loc.version.is_empty() && loc.version != api_ver;
-                guard.entries[i].flags = flags;
-                if diff_ver {
-                    guard.local_versions.insert(i as u32, loc.version);
+                if !loc.version.is_empty() && loc.version != api_ver_str {
+                    local_versions.insert(i as u32, loc.version);
                 }
-            } else {
-                guard.entries[i].flags = if is_cask { FLAG_CASK } else { 0 };
             }
+            flags_overlay.push(flags);
         }
 
+        let mut slab = BrewCatalogSlab {
+            mmap: Some(backing),
+            mmap_count: count,
+            mmap_entries_off: entries_off,
+            mmap_name_masks_off: name_masks_off,
+            mmap_desc_masks_off: desc_masks_off,
+            mmap_strings_off: strings_off,
+            mmap_strings_len: strings_len,
+            owned_strings: Vec::new(),
+            owned_entries: Vec::new(),
+            owned_name_masks: Vec::new(),
+            owned_desc_masks: Vec::new(),
+            flags_overlay,
+            local_versions,
+        };
+
         for (_, pkg) in installed_formulae {
-            installed_count += 1;
-            guard.push_local_only(pkg);
+            slab.push_local_only(pkg);
         }
         for (_, pkg) in installed_casks {
-            installed_count += 1;
-            guard.push_local_only(pkg);
+            slab.push_local_only(pkg);
         }
-        installed_count
-    });
-    result.unwrap_or(0)
+
+        slab.shrink_to_fit();
+        let loaded = slab.len() as u32;
+        if let Ok(mut guard) = index.slab.write() {
+            *guard = slab;
+        }
+        loaded
+    }
+}
+
+/// Zero-copy `mmap` loader for `catalog.bin` v2 (<0.5ms, clean file-backed pages)
+/// and parallel merge of local Cellar/Caskroom state into the lightweight overlay.
+#[no_mangle]
+pub extern "C" fn upkeep_brew_index_load_binary_cache(
+    ptr: *mut BrewSearchIndex,
+    cache_path_utf8: *const c_char,
+    prefix_utf8: *const c_char,
+) -> u32 {
+    if ptr.is_null() || cache_path_utf8.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let cache_path = cstr_to_str(cache_path_utf8);
+    if cache_path.is_empty() {
+        return 0;
+    }
+    let prefix = cstr_to_str(prefix_utf8);
+    load_binary_cache_internal(index, Path::new(cache_path), prefix)
+}
+
+/// Persists the current Homebrew catalog index to a compact `mmap`-ready binary cache atomically.
+#[no_mangle]
+pub extern "C" fn upkeep_brew_index_save_binary_cache(
+    ptr: *const BrewSearchIndex,
+    cache_path_utf8: *const c_char,
+) -> bool {
+    if ptr.is_null() || cache_path_utf8.is_null() {
+        return false;
+    }
+    let index = unsafe { &*ptr };
+    let cache_path = cstr_to_str(cache_path_utf8);
+    if cache_path.is_empty() {
+        return false;
+    }
+    save_binary_cache_internal(index, Path::new(cache_path))
+}
+
+/// Refreshes only local Cellar/Caskroom/pinned state in-place (~5ms) in `flags_overlay`
+/// without re-parsing API JSON or dirtying `mmap` pages.
+#[no_mangle]
+pub extern "C" fn upkeep_brew_index_refresh_local(
+    ptr: *mut BrewSearchIndex,
+    prefix_utf8: *const c_char,
+) -> u32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let prefix = cstr_to_str(prefix_utf8);
+    let installed = scan_brew_dirs_internal(prefix);
+    let (mut installed_formulae, mut installed_casks) = split_installed_maps(installed);
+
+    let Ok(mut guard) = index.slab.write() else {
+        return 0;
+    };
+
+    guard.local_versions.clear();
+    let mut installed_count: u32 = 0;
+    let len = guard.len();
+
+    for i in 0..len {
+        let is_cask = guard.is_cask_at(i);
+        let local = {
+            let name = guard.name_of(i);
+            if is_cask {
+                installed_casks.remove(name)
+            } else {
+                installed_formulae.remove(name)
+            }
+        };
+
+        if let Some(loc) = local {
+            installed_count += 1;
+            let api_ver = guard.api_ver_of(i);
+            let outdated = if is_cask {
+                !loc.version.is_empty()
+                    && !api_ver.is_empty()
+                    && api_ver != "latest"
+                    && loc.version != "latest"
+                    && api_ver != loc.version
+                    && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater
+            } else {
+                !loc.is_pinned
+                    && !loc.version.is_empty()
+                    && !api_ver.is_empty()
+                    && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater
+            };
+            let mut flags = if is_cask { FLAG_CASK } else { 0 } | FLAG_INSTALLED;
+            if outdated {
+                flags |= FLAG_OUTDATED;
+            }
+            if loc.is_pinned {
+                flags |= FLAG_PINNED;
+            }
+            let diff_ver = !loc.version.is_empty() && loc.version != api_ver;
+            guard.flags_overlay[i] = flags;
+            if diff_ver {
+                guard.local_versions.insert(i as u32, loc.version);
+            }
+        } else {
+            guard.flags_overlay[i] = if is_cask { FLAG_CASK } else { 0 };
+        }
+    }
+
+    for (_, pkg) in installed_formulae {
+        installed_count += 1;
+        guard.push_local_only(pkg);
+    }
+    for (_, pkg) in installed_casks {
+        installed_count += 1;
+        guard.push_local_only(pkg);
+    }
+    installed_count
 }
 
 /// Fast parallel native macOS user cache scanner using getattrlistbulk + bounded Rayon pool.
 #[no_mangle]
 pub extern "C" fn upkeep_scan_caches_json() -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        if home.is_empty() {
-            return string_to_cstr("{\"total_bytes\":0,\"items\":[]}".to_string());
-        }
-        let home_path = PathBuf::from(&home);
-        let mut targets: Vec<(&'static str, String, PathBuf)> = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return string_to_cstr("{\"total_bytes\":0,\"items\":[]}".to_string());
+    }
+    let home_path = PathBuf::from(&home);
+    let mut targets: Vec<(&'static str, String, PathBuf)> = Vec::new();
 
-        // 1. User App Caches (top-level entries in ~/Library/Caches, skipping protected Apple caches)
-        let caches_dir = home_path.join("Library/Caches");
-        if let Ok(entries) = fs::read_dir(&caches_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.')
-                    || name.starts_with("com.apple.")
-                    || name == "CloudKit"
-                    || name == "Homebrew"
-                {
-                    continue;
+    // 1. User App Caches (top-level entries in ~/Library/Caches, skipping protected Apple caches)
+    let caches_dir = home_path.join("Library/Caches");
+    if let Ok(entries) = fs::read_dir(&caches_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || name.starts_with("com.apple.")
+                || name == "CloudKit"
+                || name == "Homebrew"
+            {
+                continue;
+            }
+            targets.push(("User App Caches", name, entry.path()));
+        }
+    }
+
+    // 2. Developer & Package Manager Caches
+    let dev_targets: [(&str, &str, PathBuf); 8] = [
+        (
+            "Developer Tools",
+            "Xcode DerivedData",
+            home_path.join("Library/Developer/Xcode/DerivedData"),
+        ),
+        (
+            "Developer Tools",
+            "Homebrew Download Cache",
+            home_path.join("Library/Caches/Homebrew"),
+        ),
+        ("Developer Tools", "npm Cache", home_path.join(".npm/_cacache")),
+        ("Developer Tools", "pip Cache", home_path.join(".cache/pip")),
+        (
+            "Developer Tools",
+            "Cargo Registry Cache",
+            home_path.join(".cargo/registry/cache"),
+        ),
+        (
+            "Developer Tools",
+            "Gradle Cache",
+            home_path.join(".gradle/caches"),
+        ),
+        (
+            "Developer Tools",
+            "Yarn Cache",
+            home_path.join("Library/Caches/Yarn"),
+        ),
+        (
+            "Developer Tools",
+            "pnpm Store Cache",
+            home_path.join("Library/Caches/pnpm"),
+        ),
+    ];
+    for (cat, name, p) in dev_targets {
+        if p.exists() {
+            targets.push((cat, name.to_string(), p));
+        }
+    }
+
+    // 3. User Logs
+    let logs_dir = home_path.join("Library/Logs");
+    if let Ok(entries) = fs::read_dir(&logs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                targets.push(("User Logs", name, entry.path()));
+            }
+        }
+    }
+
+    let mut items: Vec<CacheScanItem> = worker_pool().install(|| {
+        targets
+            .into_par_iter()
+            .map_init(BulkScratch::new, |scratch, (cat, name, p)| {
+                let size = calculate_path_size_accurate_with_scratch(&p, scratch);
+                if size < 4096 {
+                    return None;
                 }
-                targets.push(("User App Caches", name, entry.path()));
-            }
-        }
-
-        // 2. Developer & Package Manager Caches
-        let dev_targets: [(&str, &str, PathBuf); 8] = [
-            (
-                "Developer Tools",
-                "Xcode DerivedData",
-                home_path.join("Library/Developer/Xcode/DerivedData"),
-            ),
-            (
-                "Developer Tools",
-                "Homebrew Download Cache",
-                home_path.join("Library/Caches/Homebrew"),
-            ),
-            ("Developer Tools", "npm Cache", home_path.join(".npm/_cacache")),
-            ("Developer Tools", "pip Cache", home_path.join(".cache/pip")),
-            (
-                "Developer Tools",
-                "Cargo Registry Cache",
-                home_path.join(".cargo/registry/cache"),
-            ),
-            (
-                "Developer Tools",
-                "Gradle Cache",
-                home_path.join(".gradle/caches"),
-            ),
-            (
-                "Developer Tools",
-                "Yarn Cache",
-                home_path.join("Library/Caches/Yarn"),
-            ),
-            (
-                "Developer Tools",
-                "pnpm Store Cache",
-                home_path.join("Library/Caches/pnpm"),
-            ),
-        ];
-        for (cat, name, p) in dev_targets {
-            if p.exists() {
-                targets.push((cat, name.to_string(), p));
-            }
-        }
-
-        // 3. User Logs
-        let logs_dir = home_path.join("Library/Logs");
-        if let Ok(entries) = fs::read_dir(&logs_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with('.') {
-                    targets.push(("User Logs", name, entry.path()));
-                }
-            }
-        }
-
-        let mut items: Vec<CacheScanItem> = worker_pool().install(|| {
-            targets
-                .into_par_iter()
-                .map_init(BulkScratch::new, |scratch, (cat, name, p)| {
-                    let size = calculate_path_size_accurate_with_scratch(&p, scratch);
-                    if size < 4096 {
-                        return None;
-                    }
-                    Some(CacheScanItem {
-                        category: cat.to_string(),
-                        name,
-                        path: p.to_string_lossy().into_owned(),
-                        size_bytes: size,
-                    })
+                Some(CacheScanItem {
+                    category: cat.to_string(),
+                    name,
+                    path: p.to_string_lossy().into_owned(),
+                    size_bytes: size,
                 })
-                .flatten()
-                .collect()
-        });
-
-        items.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-        let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
-        let payload = CacheScanPayload { total_bytes, items };
-        string_to_cstr(
-            serde_json::to_string(&payload)
-                .unwrap_or_else(|_| "{\"total_bytes\":0,\"items\":[]}".into()),
-        )
+            })
+            .flatten()
+            .collect()
     });
-    result.unwrap_or_else(|_| string_to_cstr("{\"total_bytes\":0,\"items\":[]}".to_string()))
+
+    items.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let payload = CacheScanPayload { total_bytes, items };
+    string_to_cstr(
+        serde_json::to_string(&payload)
+            .unwrap_or_else(|_| "{\"total_bytes\":0,\"items\":[]}".into()),
+    )
 }
 
 /// Returns all installed packages from the merged API + local index as JSON (sorted by name).
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_installed_json(ptr: *const BrewSearchIndex) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
-            return string_to_cstr("[]".to_string());
-        }
-        let index = unsafe { &*ptr };
-        let Ok(guard) = index.slab.read() else {
-            return string_to_cstr("[]".to_string());
-        };
-        let mut installed: Vec<BrewPackageRef<'_>> = guard
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.is_installed())
-            .map(|(idx, _)| guard.as_wire_ref(idx))
-            .collect();
-        installed.sort_unstable_by(|a, b| cmp_ignore_ascii_case(a.name, b.name));
-        string_to_cstr(serde_json::to_string(&installed).unwrap_or_else(|_| "[]".into()))
-    });
-    result.unwrap_or_else(|_| string_to_cstr("[]".to_string()))
+    if ptr.is_null() {
+        return string_to_cstr("[]".to_string());
+    }
+    let index = unsafe { &*ptr };
+    let Ok(guard) = index.slab.read() else {
+        return string_to_cstr("[]".to_string());
+    };
+    let mut installed: Vec<BrewPackageRef<'_>> = (0..guard.len())
+        .filter(|&idx| guard.is_installed_at(idx))
+        .map(|idx| guard.as_wire_ref(idx))
+        .collect();
+    installed.sort_unstable_by(|a, b| cmp_ignore_ascii_case(a.name, b.name));
+    string_to_cstr(serde_json::to_string(&installed).unwrap_or_else(|_| "[]".into()))
+}
+
+/// Zero-JSON packed binary FFI returning all installed packages (sorted by name).
+#[no_mangle]
+pub extern "C" fn upkeep_brew_index_installed_bin(
+    ptr: *const BrewSearchIndex,
+) -> UpkeepBinaryBuffer {
+    if ptr.is_null() {
+        return UpkeepBinaryBuffer::empty();
+    }
+    let index = unsafe { &*ptr };
+    let Ok(guard) = index.slab.read() else {
+        return UpkeepBinaryBuffer::empty();
+    };
+    let mut indices: Vec<usize> = (0..guard.len())
+        .filter(|&idx| guard.is_installed_at(idx))
+        .collect();
+    indices.sort_unstable_by(|&a, &b| cmp_ignore_ascii_case(guard.name_of(a), guard.name_of(b)));
+    let mut out = Vec::with_capacity(4 + indices.len() * 96);
+    out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
+    for idx in indices {
+        guard.write_package_bin(idx, &mut out);
+    }
+    UpkeepBinaryBuffer::from_vec(out)
 }
 
 #[inline]
-fn score_slab_package(
+fn score_slab_package_indexed(
     slab: &BrewCatalogSlab,
-    entry: &SlabPackage,
+    idx: usize,
+    name_might_match: bool,
+    desc_might_match: bool,
     query_lower: &str,
     q_bytes: &[u8],
     pattern: &Pattern,
@@ -1903,56 +2429,59 @@ fn score_slab_package(
     char_buf: &mut Vec<char>,
     skip_description: bool,
 ) -> Option<u32> {
-    let installed_bonus: u32 = if entry.is_installed() { 180 } else { 0 };
-    let name = slab.str_of(entry.name);
+    let installed_bonus: u32 = if slab.is_installed_at(idx) { 180 } else { 0 };
 
-    // Tier 1: Exact name match
-    if name.eq_ignore_ascii_case(query_lower) {
-        return Some(200_000 + installed_bonus);
-    }
+    if name_might_match {
+        let name = slab.name_of(idx);
 
-    // Tier 2: Prefix name match (prefer shorter, closer names)
-    if starts_with_ignore_ascii_case(name, query_lower) {
-        let extra = (name.len().saturating_sub(query_lower.len()) as u32).min(4_000);
-        return Some(120_000 - extra * 10 + installed_bonus);
-    }
+        // Tier 1: Exact name match
+        if name.eq_ignore_ascii_case(query_lower) {
+            return Some(200_000 + installed_bonus);
+        }
 
-    // Tier 3: Substring name match (SIMD memchr2, zero allocs)
-    if let Some(pos) = find_ascii_case_insensitive(name.as_bytes(), q_bytes) {
-        let boundary_bonus: u32 = if pos > 0 {
-            let prev = name.as_bytes()[pos - 1];
-            if prev == b'-' || prev == b'_' || prev == b'@' || prev == b'/' || prev == b'.' {
-                5_000
+        // Tier 2: Prefix name match (prefer shorter, closer names)
+        if starts_with_ignore_ascii_case(name, query_lower) {
+            let extra = (name.len().saturating_sub(query_lower.len()) as u32).min(4_000);
+            return Some(120_000 - extra * 10 + installed_bonus);
+        }
+
+        // Tier 3: Substring name match (SIMD memchr2, zero allocs)
+        if let Some(pos) = find_ascii_case_insensitive(name.as_bytes(), q_bytes) {
+            let boundary_bonus: u32 = if pos > 0 {
+                let prev = name.as_bytes()[pos - 1];
+                if prev == b'-' || prev == b'_' || prev == b'@' || prev == b'/' || prev == b'.' {
+                    5_000
+                } else {
+                    0
+                }
             } else {
-                0
-            }
-        } else {
-            5_000
-        };
-        let pos_penalty = (pos as u32).min(500) * 40;
-        let len_penalty = (name.len().saturating_sub(query_lower.len()) as u32).min(500) * 15;
-        return Some(75_000 + boundary_bonus - pos_penalty - len_penalty + installed_bonus);
+                5_000
+            };
+            let pos_penalty = (pos as u32).min(500) * 40;
+            let len_penalty = (name.len().saturating_sub(query_lower.len()) as u32).min(500) * 15;
+            return Some(75_000 + boundary_bonus - pos_penalty - len_penalty + installed_bonus);
+        }
+
+        // Tier 4: Fuzzy name match (zero-copy Utf32Str for ASCII package names)
+        char_buf.clear();
+        if let Some(name_score) = pattern.score(Utf32Str::new(name, char_buf), matcher) {
+            let len_penalty = (name.len() as u32).min(200) * 10;
+            return Some(
+                25_000u32
+                    .saturating_add(name_score)
+                    .saturating_sub(len_penalty)
+                    + installed_bonus,
+            );
+        }
     }
 
-    // Tier 4: Fuzzy name match (zero-copy Utf32Str for ASCII package names)
-    char_buf.clear();
-    if let Some(name_score) = pattern.score(Utf32Str::new(name, char_buf), matcher) {
-        let len_penalty = (name.len() as u32).min(200) * 10;
-        return Some(
-            25_000u32
-                .saturating_add(name_score)
-                .saturating_sub(len_penalty)
-                + installed_bonus,
-        );
-    }
-
-    // Short-circuit Tier 5 description scan when top-K name matches are already full.
-    if skip_description {
+    // Short-circuit Tier 5 description scan when top-K name matches are already full or bitmask missed.
+    if skip_description || !desc_might_match {
         return None;
     }
 
     // Tier 5: Description match
-    let desc = slab.str_of(entry.desc);
+    let desc = slab.desc_of(idx);
     if !desc.is_empty() {
         let desc_bytes = desc.as_bytes();
         if contains_ascii_case_insensitive(desc_bytes, q_bytes) {
@@ -1975,6 +2504,143 @@ fn score_slab_package(
     None
 }
 
+/// Scans a contiguous SoA slice of `(name_masks, desc_masks)` using ARM64 NEON SIMD
+/// (`vld1q_u32` + `vandq_u32` + `vceqq_u32` + `vmaxvq_u32`) to reject ~90% of non-matching
+/// packages in L1 cache without ever touching `strings` or `nucleo-matcher`.
+#[allow(clippy::too_many_arguments)]
+fn scan_mask_slice(
+    slab: &BrewCatalogSlab,
+    base_idx: usize,
+    name_masks: &[u32],
+    desc_masks: &[u32],
+    query_mask: u32,
+    query_lower: &str,
+    q_bytes: &[u8],
+    pattern: &Pattern,
+    filter_mode: i32,
+    installed_only: bool,
+    limit: usize,
+    cancellation: Option<&BrewSearchCancellation>,
+    matcher: &mut Matcher,
+    char_buf: &mut Vec<char>,
+    high_tier_count: &mut usize,
+    out: &mut Vec<(u32, u32)>,
+) -> bool {
+    let len = name_masks.len();
+    let flags = &slab.flags_overlay[base_idx..base_idx + len];
+    let matches_filter = |f: u8| -> bool {
+        (!installed_only || (f & FLAG_INSTALLED) != 0)
+            && match filter_mode {
+                0 => (f & FLAG_CASK) == 0,
+                1 => (f & FLAG_CASK) != 0,
+                _ => true,
+            }
+    };
+
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    if query_mask != 0 && len >= 4 {
+        use std::arch::aarch64::{vandq_u32, vceqq_u32, vdupq_n_u32, vld1q_u32, vmaxvq_u32};
+        let qv = unsafe { vdupq_n_u32(query_mask) };
+        let simd_end = len & !3;
+
+        while i < simd_end {
+            if (i & 255) == 0
+                && cancellation.is_some_and(|t| t.0.load(AtomicOrdering::Relaxed))
+            {
+                return false;
+            }
+            let skip_desc = limit > 0 && *high_tier_count >= limit;
+            unsafe {
+                let nm = vld1q_u32(name_masks.as_ptr().add(i));
+                let nm_eq = vceqq_u32(vandq_u32(nm, qv), qv);
+                let any_name = vmaxvq_u32(nm_eq) != 0;
+
+                if !any_name {
+                    if skip_desc {
+                        i += 4;
+                        continue;
+                    }
+                    let dm = vld1q_u32(desc_masks.as_ptr().add(i));
+                    let dm_eq = vceqq_u32(vandq_u32(dm, qv), qv);
+                    if vmaxvq_u32(dm_eq) == 0 {
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+
+            // At least one of the 4 lanes matched the bitmask; score matching lanes.
+            for lane in 0..4 {
+                let off = i + lane;
+                if !matches_filter(flags[off]) {
+                    continue;
+                }
+                let nm_ok = (name_masks[off] & query_mask) == query_mask;
+                let dm_ok = !skip_desc && (desc_masks[off] & query_mask) == query_mask;
+                if !nm_ok && !dm_ok {
+                    continue;
+                }
+                let idx = base_idx + off;
+                if let Some(score) = score_slab_package_indexed(
+                    slab,
+                    idx,
+                    nm_ok,
+                    dm_ok,
+                    query_lower,
+                    q_bytes,
+                    pattern,
+                    matcher,
+                    char_buf,
+                    skip_desc,
+                ) {
+                    if score >= 25_000 {
+                        *high_tier_count += 1;
+                    }
+                    out.push((score, idx as u32));
+                }
+            }
+            i += 4;
+        }
+    }
+
+    // Scalar loop (handles remaining 0..3 tail elements on aarch64, or full slice when query_mask == 0 / non-aarch64)
+    while i < len {
+        if (i & 255) == 0 && cancellation.is_some_and(|t| t.0.load(AtomicOrdering::Relaxed)) {
+            return false;
+        }
+        if matches_filter(flags[i]) {
+            let skip_desc = limit > 0 && *high_tier_count >= limit;
+            let nm_ok = query_mask == 0 || (name_masks[i] & query_mask) == query_mask;
+            let dm_ok = !skip_desc && (query_mask == 0 || (desc_masks[i] & query_mask) == query_mask);
+            if nm_ok || dm_ok {
+                let idx = base_idx + i;
+                if let Some(score) = score_slab_package_indexed(
+                    slab,
+                    idx,
+                    nm_ok,
+                    dm_ok,
+                    query_lower,
+                    q_bytes,
+                    pattern,
+                    matcher,
+                    char_buf,
+                    skip_desc,
+                ) {
+                    if score >= 25_000 {
+                        *high_tier_count += 1;
+                    }
+                    out.push((score, idx as u32));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    true
+}
+
 fn parallel_score_indices(
     slab: &BrewCatalogSlab,
     query: &str,
@@ -1987,118 +2653,84 @@ fn parallel_score_indices(
     if cancelled() {
         return Vec::new();
     }
-    let entries = &slab.entries;
-    let matches_filter = |e: &SlabPackage| {
-        (!installed_only || e.is_installed())
-            && match filter_mode {
-                0 => !e.is_cask(),
-                1 => e.is_cask(),
-                _ => true,
-            }
-    };
-
+    let total = slab.len();
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| matches_filter(e))
+        return (0..total)
+            .filter(|&idx| {
+                let f = slab.flags_at(idx);
+                (!installed_only || (f & FLAG_INSTALLED) != 0)
+                    && match filter_mode {
+                        0 => (f & FLAG_CASK) == 0,
+                        1 => (f & FLAG_CASK) != 0,
+                        _ => true,
+                    }
+            })
             .take(limit)
-            .map(|(idx, _)| (1u32, idx as u32))
+            .map(|idx| (1u32, idx as u32))
             .collect();
     }
 
     let query_lower = trimmed.to_ascii_lowercase();
     let q_bytes = query_lower.as_bytes();
+    let query_mask = if trimmed.is_ascii() {
+        ascii_char_mask(trimmed)
+    } else {
+        0
+    };
     let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
 
-    // Avoid Rayon wakeup overhead for small catalogs or installed-only scans.
-    let mut scored: Vec<(u32, u32)> = if entries.len() < 1024 || installed_only {
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut char_buf = Vec::with_capacity(256);
-        let mut high_tier_count = 0usize;
-        let mut local = Vec::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if idx % 32 == 0 && cancelled() {
-                return Vec::new();
-            }
-            if !matches_filter(entry) {
-                continue;
-            }
-            let skip_desc = limit > 0 && high_tier_count >= limit;
-            if let Some(score) = score_slab_package(
-                slab,
-                entry,
-                &query_lower,
-                q_bytes,
-                &pattern,
-                &mut matcher,
-                &mut char_buf,
-                skip_desc,
-            ) {
-                if score >= 25_000 {
-                    high_tier_count += 1;
-                }
-                local.push((score, idx as u32));
-            }
-        }
-        local
-    } else {
-        // Chunked parallel scan on bounded worker pool with scoped Matcher (freed immediately after search).
-        const CHUNK_SIZE: usize = 1024;
-        let chunk_results: Vec<Vec<(u32, u32)>> = worker_pool().install(|| {
-            entries
-                .par_chunks(CHUNK_SIZE)
-                .enumerate()
-                .map_init(
-                    || (Matcher::new(Config::DEFAULT), Vec::with_capacity(256)),
-                    |(matcher, char_buf), (chunk_idx, chunk)| {
-                        let base_idx = chunk_idx * CHUNK_SIZE;
-                        let mut high_tier_count = 0usize;
-                        let mut local = Vec::new();
-                        for (offset, entry) in chunk.iter().enumerate() {
-                            if offset % 32 == 0 && cancelled() {
-                                return Vec::new();
-                            }
-                            if !matches_filter(entry) {
-                                continue;
-                            }
-                            let skip_desc = limit > 0 && high_tier_count >= limit;
-                            if let Some(score) = score_slab_package(
-                                slab,
-                                entry,
-                                &query_lower,
-                                q_bytes,
-                                &pattern,
-                                matcher,
-                                char_buf,
-                                skip_desc,
-                            ) {
-                                if score >= 25_000 {
-                                    high_tier_count += 1;
-                                }
-                                local.push((score, (base_idx + offset) as u32));
-                            }
-                        }
-                        if limit > 0 && local.len() > limit {
-                            local.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
-                            local.truncate(limit);
-                        }
-                        local
-                    },
-                )
-                .collect()
-        });
-        if cancelled() {
-            return Vec::new();
-        }
-        let total_len: usize = chunk_results.iter().map(Vec::len).sum();
-        let mut merged = Vec::with_capacity(total_len);
-        for chunk in chunk_results {
-            merged.extend(chunk);
-        }
-        merged
-    };
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut char_buf = Vec::with_capacity(256);
+    let mut high_tier_count = 0usize;
+    let mut scored = Vec::with_capacity(limit.saturating_mul(2).max(64));
+
+    // Single-threaded NEON SoA scan over L1-resident bitmasks (~0.1-0.2 ms for 15k entries, zero Rayon wakeup overhead).
+    if slab.mmap_count > 0
+        && !scan_mask_slice(
+            slab,
+            0,
+            slab.mmap_name_masks(),
+            slab.mmap_desc_masks(),
+            query_mask,
+            &query_lower,
+            q_bytes,
+            &pattern,
+            filter_mode,
+            installed_only,
+            limit,
+            cancellation,
+            &mut matcher,
+            &mut char_buf,
+            &mut high_tier_count,
+            &mut scored,
+        )
+    {
+        return Vec::new();
+    }
+
+    if !slab.owned_entries.is_empty()
+        && !scan_mask_slice(
+            slab,
+            slab.mmap_count,
+            &slab.owned_name_masks,
+            &slab.owned_desc_masks,
+            query_mask,
+            &query_lower,
+            q_bytes,
+            &pattern,
+            filter_mode,
+            installed_only,
+            limit,
+            cancellation,
+            &mut matcher,
+            &mut char_buf,
+            &mut high_tier_count,
+            &mut scored,
+        )
+    {
+        return Vec::new();
+    }
 
     if scored.len() > limit && limit > 0 {
         scored.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
@@ -2106,10 +2738,7 @@ fn parallel_score_indices(
     }
     scored.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0).then_with(|| {
-            cmp_ignore_ascii_case(
-                slab.str_of(entries[a.1 as usize].name),
-                slab.str_of(entries[b.1 as usize].name),
-            )
+            cmp_ignore_ascii_case(slab.name_of(a.1 as usize), slab.name_of(b.1 as usize))
         })
     });
     scored
@@ -2124,7 +2753,12 @@ pub extern "C" fn upkeep_brew_index_search_scoped_json(
     installed_only: bool,
 ) -> *mut c_char {
     upkeep_brew_index_search_cancellable_json(
-        ptr, query_utf8, limit, filter_mode, installed_only, std::ptr::null(),
+        ptr,
+        query_utf8,
+        limit,
+        filter_mode,
+        installed_only,
+        std::ptr::null(),
     )
 }
 
@@ -2156,30 +2790,80 @@ pub extern "C" fn upkeep_brew_index_search_cancellable_json(
     installed_only: bool,
     token: *const BrewSearchCancellation,
 ) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() {
-            return string_to_cstr("[]".to_string());
-        }
-        let index = unsafe { &*ptr };
-        let query = cstr_to_str(query_utf8);
-        let Ok(guard) = index.slab.read() else {
-            return string_to_cstr("[]".to_string());
-        };
+    if ptr.is_null() {
+        return string_to_cstr("[]".to_string());
+    }
+    let index = unsafe { &*ptr };
+    let query = cstr_to_str(query_utf8);
+    let Ok(guard) = index.slab.read() else {
+        return string_to_cstr("[]".to_string());
+    };
 
-        let cancellation = unsafe { token.as_ref() };
-        let top_indices = parallel_score_indices(
-            &guard, query, filter_mode, limit as usize, installed_only, cancellation,
-        );
-        if cancellation.is_some_and(|token| token.0.load(AtomicOrdering::Relaxed)) {
-            return string_to_cstr("[]".to_string());
+    let cancellation = unsafe { token.as_ref() };
+    let top_indices = parallel_score_indices(
+        &guard,
+        query,
+        filter_mode,
+        limit as usize,
+        installed_only,
+        cancellation,
+    );
+    if cancellation.is_some_and(|token| token.0.load(AtomicOrdering::Relaxed)) {
+        return string_to_cstr("[]".to_string());
+    }
+    let top: Vec<BrewPackageRef<'_>> = top_indices
+        .into_iter()
+        .map(|(_, idx)| guard.as_wire_ref(idx as usize))
+        .collect();
+    string_to_cstr(serde_json::to_string(&top).unwrap_or_else(|_| "[]".into()))
+}
+
+/// Zero-JSON packed binary FFI for cancellable Homebrew search.
+#[no_mangle]
+pub extern "C" fn upkeep_brew_index_search_cancellable_bin(
+    ptr: *const BrewSearchIndex,
+    query_utf8: *const c_char,
+    limit: u32,
+    filter_mode: i32,
+    installed_only: bool,
+    token: *const BrewSearchCancellation,
+) -> UpkeepBinaryBuffer {
+    if ptr.is_null() {
+        return UpkeepBinaryBuffer::empty();
+    }
+    let index = unsafe { &*ptr };
+    let query = cstr_to_str(query_utf8);
+    let Ok(guard) = index.slab.read() else {
+        return UpkeepBinaryBuffer::empty();
+    };
+
+    let cancellation = unsafe { token.as_ref() };
+    let top_indices = parallel_score_indices(
+        &guard,
+        query,
+        filter_mode,
+        limit as usize,
+        installed_only,
+        cancellation,
+    );
+    if cancellation.is_some_and(|token| token.0.load(AtomicOrdering::Relaxed)) {
+        return UpkeepBinaryBuffer::empty();
+    }
+    let mut out = Vec::with_capacity(4 + top_indices.len() * 96);
+    out.extend_from_slice(&(top_indices.len() as u32).to_le_bytes());
+    for (_, idx) in top_indices {
+        guard.write_package_bin(idx as usize, &mut out);
+    }
+    UpkeepBinaryBuffer::from_vec(out)
+}
+
+#[no_mangle]
+pub extern "C" fn upkeep_buffer_free(buf: UpkeepBinaryBuffer) {
+    if !buf.ptr.is_null() && buf.cap > 0 {
+        unsafe {
+            drop(Vec::from_raw_parts(buf.ptr, buf.len, buf.cap));
         }
-        let top: Vec<BrewPackageRef<'_>> = top_indices
-            .into_iter()
-            .map(|(_, idx)| guard.as_wire_ref(idx as usize))
-            .collect();
-        string_to_cstr(serde_json::to_string(&top).unwrap_or_else(|_| "[]".into()))
-    });
-    result.unwrap_or_else(|_| string_to_cstr("[]".to_string()))
+    }
 }
 
 #[no_mangle]
@@ -2192,7 +2876,7 @@ pub extern "C" fn upkeep_brew_index_search_json(
     upkeep_brew_index_search_scoped_json(ptr, query_utf8, limit, filter_mode, false)
 }
 
-/// Zero-allocation parallel search: writes matches into caller-allocated UpkeepMatch array.
+/// Zero-allocation search: writes matches into caller-allocated UpkeepMatch array.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_search_fast(
     ptr: *const BrewSearchIndex,
@@ -2201,26 +2885,23 @@ pub extern "C" fn upkeep_brew_index_search_fast(
     out_matches: *mut UpkeepMatch,
     capacity: u32,
 ) -> u32 {
-    let result = std::panic::catch_unwind(|| {
-        if ptr.is_null() || out_matches.is_null() || capacity == 0 {
-            return 0;
-        }
-        let index = unsafe { &*ptr };
-        let query = cstr_to_str(query_utf8);
-        let Ok(guard) = index.slab.read() else {
-            return 0;
-        };
+    if ptr.is_null() || out_matches.is_null() || capacity == 0 {
+        return 0;
+    }
+    let index = unsafe { &*ptr };
+    let query = cstr_to_str(query_utf8);
+    let Ok(guard) = index.slab.read() else {
+        return 0;
+    };
 
-        let scored = parallel_score_indices(&guard, query, filter_mode, capacity as usize, false, None);
-        let count = (scored.len() as u32).min(capacity);
-        for (i, (score, idx)) in scored.into_iter().take(count as usize).enumerate() {
-            unsafe {
-                *out_matches.add(i) = UpkeepMatch { index: idx, score };
-            }
+    let scored = parallel_score_indices(&guard, query, filter_mode, capacity as usize, false, None);
+    let count = (scored.len() as u32).min(capacity);
+    for (i, (score, idx)) in scored.into_iter().take(count as usize).enumerate() {
+        unsafe {
+            *out_matches.add(i) = UpkeepMatch { index: idx, score };
         }
-        count
-    });
-    result.unwrap_or(0)
+    }
+    count
 }
 
 /// Thread-local zero-allocation nucleo fuzzy score for single-pair calls.
@@ -2229,24 +2910,21 @@ pub extern "C" fn upkeep_fuzzy_score(
     query_utf8: *const c_char,
     candidate_utf8: *const c_char,
 ) -> i32 {
-    let result = std::panic::catch_unwind(|| {
-        let query = cstr_to_str(query_utf8);
-        if query.is_empty() {
-            return 0;
+    let query = cstr_to_str(query_utf8);
+    if query.is_empty() {
+        return 0;
+    }
+    let candidate = cstr_to_str(candidate_utf8);
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    TL_SINGLE_MATCHER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (matcher, buf) = &mut *guard;
+        buf.clear();
+        match pattern.score(Utf32Str::new(candidate, buf), matcher) {
+            Some(score) => score as i32,
+            None => -1,
         }
-        let candidate = cstr_to_str(candidate_utf8);
-        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-        TL_SINGLE_MATCHER.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let (matcher, buf) = &mut *guard;
-            buf.clear();
-            match pattern.score(Utf32Str::new(candidate, buf), matcher) {
-                Some(score) => score as i32,
-                None => -1,
-            }
-        })
-    });
-    result.unwrap_or(-1)
+    })
 }
 
 // MARK: - Application Scanner (Two-Phase Metadata + Parallel APFS Sizing)
@@ -2315,6 +2993,20 @@ pub(crate) fn extract_xml_plist_string(bytes: &[u8], key_tag: &[u8]) -> Option<S
         return None;
     }
     Some(raw.to_string())
+}
+
+pub(crate) fn extract_xml_plist_int(bytes: &[u8], key_tag: &[u8]) -> Option<i64> {
+    let pos = memmem::find(bytes, key_tag)?;
+    let after_key = &bytes[pos + key_tag.len()..];
+    let open_tag = b"<integer>";
+    let open_pos = memmem::find(after_key, open_tag)?;
+    if memmem::find(&after_key[..open_pos], b"<key>").is_some() {
+        return None;
+    }
+    let rest = &after_key[open_pos + open_tag.len()..];
+    let close_tag = b"</integer>";
+    let close_pos = memmem::find(rest, close_tag)?;
+    std::str::from_utf8(&rest[..close_pos]).ok()?.trim().parse().ok()
 }
 
 pub(crate) fn read_bundle_id(app_path: &Path) -> String {
@@ -2958,10 +3650,10 @@ fn evaluate_holdback(path_str: &str, home: &str, is_system: bool) -> (bool, Opti
 }
 
 fn launch_plist_owned_by_app(plist_path: &Path, bundle_ids: &[String], app_path: &str) -> bool {
-    let Ok(parsed) = plist::from_file::<_, LaunchAgentPlist>(plist_path) else {
+    let Ok(bytes) = fs::read(plist_path) else {
         return false;
     };
-    if let Some(label) = parsed.label.as_deref() {
+    let matches_label = |label: &str| -> bool {
         let label_bytes = label.as_bytes();
         for bid in bundle_ids {
             let bid_bytes = bid.as_bytes();
@@ -2973,12 +3665,44 @@ fn launch_plist_owned_by_app(plist_path: &Path, bundle_ids: &[String], app_path:
                 return true;
             }
         }
+        false
+    };
+    let app_trimmed = app_path.trim_end_matches('/');
+    let matches_app_path = |p: &str| -> bool {
+        !app_path.is_empty() && (p == app_path || starts_with_sep(p, app_trimmed, b'/'))
+    };
+
+    // Fast XML plist byte-scanner path (avoids full DOM deserialization for standard XML plists)
+    if !bytes.starts_with(b"bplist00") {
+        if let Some(label) = extract_xml_plist_string(&bytes, b"<key>Label</key>") {
+            if matches_label(&label) {
+                return true;
+            }
+        }
+        if !app_path.is_empty() {
+            if let Some(prog) = extract_xml_plist_string(&bytes, b"<key>Program</key>") {
+                if matches_app_path(&prog) {
+                    return true;
+                }
+            }
+            if let Some(first) = extract_xml_plist_string(&bytes, b"<key>ProgramArguments</key>") {
+                if matches_app_path(&first) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let Ok(parsed) = plist::from_bytes::<LaunchAgentPlist>(&bytes) else {
+        return false;
+    };
+    if let Some(label) = parsed.label.as_deref() {
+        if matches_label(label) {
+            return true;
+        }
     }
     if !app_path.is_empty() {
-        let app_trimmed = app_path.trim_end_matches('/');
-        let matches_app_path = |p: &str| {
-            p == app_path || starts_with_sep(p, app_trimmed, b'/')
-        };
         if let Some(prog) = parsed.program.as_deref() {
             if matches_app_path(prog) {
                 return true;
@@ -3295,12 +4019,23 @@ pub extern "C" fn upkeep_inspect_app_uninstall_json(
                                 .filter(|p| {
                                     let meta =
                                         p.join(".com.apple.containermanagerd.metadata.plist");
-                                    let Ok(parsed) =
-                                        plist::from_file::<_, ContainerMetaPlist>(&meta)
-                                    else {
+                                    let Ok(bytes) = fs::read(&meta) else {
                                         return false;
                                     };
-                                    parsed.identifier.as_deref().map_or(false, |id| {
+                                    let identifier = if !bytes.starts_with(b"bplist00") {
+                                        extract_xml_plist_string(
+                                            &bytes,
+                                            b"<key>MCMMetadataIdentifier</key>",
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                    .or_else(|| {
+                                        plist::from_bytes::<ContainerMetaPlist>(&bytes)
+                                            .ok()
+                                            .and_then(|p| p.identifier)
+                                    });
+                                    identifier.as_deref().map_or(false, |id| {
                                         let id_lower = id.to_ascii_lowercase();
                                         matches_bundle_id_dir(&id_lower, &bundle_ids_lower)
                                     })
@@ -3910,13 +4645,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slab_streaming_search_and_clear() {
+    fn slab_streaming_search_mmap_and_bin_ffi() {
         let idx = BrewSearchIndex {
             slab: RwLock::new(BrewCatalogSlab::default()),
         };
         let formulae = br#"[
             {"name":"ripgrep","desc":"Search tool like grep","homepage":"https://example.com/rg","versions":{"stable":"14.1.0"},"revision":1},
-            {"name":"git","desc":"Distributed revision control system","homepage":"https://git-scm.com","versions":{"stable":"2.47.0"},"revision":0}
+            {"name":"git","desc":"Distributed revision control system","homepage":"https://git-scm.com","versions":{"stable":"2.47.0"},"revision":0},
+            {"name":"fd","desc":"Simple, fast and user-friendly alternative to find","homepage":"https://example.com/fd","versions":{"stable":"10.2.0"},"revision":0},
+            {"name":"bat","desc":"Clone of cat with syntax highlighting","homepage":"https://example.com/bat","versions":{"stable":"0.24.0"},"revision":0},
+            {"name":"jq","desc":"Lightweight and flexible command-line JSON processor","homepage":"https://jqlang.github.io/jq","versions":{"stable":"1.7.1"},"revision":0}
         ]"#;
         let casks = br#"[
             {"token":"visual-studio-code","desc":"Open-source code editor","version":"1.95.0","homepage":"https://code.visualstudio.com"}
@@ -3928,15 +4666,44 @@ mod tests {
         let prefix_str = empty_prefix.to_string_lossy().into_owned();
 
         let loaded = load_api_slices_internal(&idx, formulae, casks, &prefix_str);
-        let _ = fs::remove_dir_all(&empty_prefix);
-        assert_eq!(loaded, 3);
+        assert_eq!(loaded, 6);
 
         let guard = idx.slab.read().unwrap();
         let hits = parallel_score_indices(&guard, "rg", -1, 10, false, None);
         assert!(!hits.is_empty());
-        assert_eq!(guard.str_of(guard.entries[hits[0].1 as usize].name), "ripgrep");
+        assert_eq!(guard.name_of(hits[0].1 as usize), "ripgrep");
         assert_eq!(guard.version_of(hits[0].1 as usize), "14.1.0_1");
+        // Verify description match via desc_masks
+        let desc_hits = parallel_score_indices(&guard, "highlighting", -1, 10, false, None);
+        assert!(!desc_hits.is_empty());
+        assert_eq!(guard.name_of(desc_hits[0].1 as usize), "bat");
         drop(guard);
+
+        // Verify v2 mmap binary cache save + reload + CRC32 corruption rejection
+        let cache_file = std::env::temp_dir()
+            .join(format!("upkeep_mmap_cache_{}.bin", std::process::id()));
+        assert!(save_binary_cache_internal(&idx, &cache_file));
+        let idx2 = BrewSearchIndex {
+            slab: RwLock::new(BrewCatalogSlab::default()),
+        };
+        assert_eq!(load_binary_cache_internal(&idx2, &cache_file, &prefix_str), 6);
+        {
+            let g2 = idx2.slab.read().unwrap();
+            assert!(g2.mmap.is_some());
+            assert_eq!(g2.mmap_count, 6);
+            let hits2 = parallel_score_indices(&g2, "rg", -1, 10, false, None);
+            assert_eq!(g2.name_of(hits2[0].1 as usize), "ripgrep");
+            let desc2 = parallel_score_indices(&g2, "highlighting", -1, 10, false, None);
+            assert_eq!(g2.name_of(desc2[0].1 as usize), "bat");
+        }
+        // Flip a byte in the cache file and verify CRC32 rejects it cleanly
+        let mut corrupt = fs::read(&cache_file).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        fs::write(&cache_file, &corrupt).unwrap();
+        assert_eq!(load_binary_cache_internal(&idx2, &cache_file, &prefix_str), 0);
+        let _ = fs::remove_file(&cache_file);
+        let _ = fs::remove_dir_all(&empty_prefix);
 
         let raw = Box::into_raw(Box::new(idx));
         let query = CString::new("rg").unwrap();
@@ -3946,6 +4713,14 @@ mod tests {
         assert_eq!(cstr_to_str(hits_with_token), cstr_to_str(hits_without_token));
         upkeep_string_free(hits_with_token);
         upkeep_string_free(hits_without_token);
+
+        // Verify zero-JSON binary buffer FFI
+        let bin = upkeep_brew_index_search_cancellable_bin(raw, query.as_ptr(), 10, -1, false, token);
+        assert!(bin.len >= 4 && !bin.ptr.is_null());
+        let bin_slice = unsafe { std::slice::from_raw_parts(bin.ptr, bin.len) };
+        let bin_count = u32::from_le_bytes(bin_slice[0..4].try_into().unwrap());
+        assert!(bin_count >= 1);
+        upkeep_buffer_free(bin);
 
         upkeep_brew_search_cancel(token);
         let cancelled = upkeep_brew_index_search_cancellable_json(raw, query.as_ptr(), 10, -1, false, token);

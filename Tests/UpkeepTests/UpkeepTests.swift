@@ -17,7 +17,7 @@ final class UpkeepTests: XCTestCase {
         """
         let summary = MoleService.parseCleanOutput(sample, isDryRun: false)
         XCTAssertEqual(summary.totalReclaimed, "4.5GB")
-        XCTAssertEqual(summary.itemCount, 2)
+        XCTAssertEqual(summary.itemCount, 97)
         XCTAssertEqual(summary.lines.count, 3)
     }
 
@@ -38,5 +38,67 @@ final class UpkeepTests: XCTestCase {
         manager.stop()
         XCTAssertFalse(manager.isActive)
         XCTAssertEqual(manager.formattedRemaining, "Off")
+    }
+
+    func testRustBrewIndexMmapCacheAndBinarySearchFFI() {
+        let index = UpkeepEngine.RustBrewIndex()
+        let sample = [
+            BrewPackageItem(
+                name: "ripgrep",
+                description: "Search tool like grep and The Silver Searcher",
+                version: "14.1.0",
+                isCask: false,
+                isInstalled: true,
+                isOutdated: false,
+                isPinned: false,
+                homepage: "https://github.com/BurntSushi/ripgrep"
+            ),
+            BrewPackageItem(
+                name: "bat",
+                description: "Clone of cat with syntax highlighting",
+                version: "0.24.0",
+                isCask: false,
+                isInstalled: false,
+                isOutdated: false,
+                isPinned: false,
+                homepage: "https://github.com/sharkdp/bat"
+            ),
+            BrewPackageItem(
+                name: "visual-studio-code",
+                description: "Open-source code editor",
+                version: "1.95.0",
+                isCask: true,
+                isInstalled: false,
+                isOutdated: false,
+                isPinned: false,
+                homepage: "https://code.visualstudio.com"
+            )
+        ]
+        index.load(items: sample)
+        XCTAssertEqual(index.count, 3)
+
+        let hits = index.searchJSON(query: "rg", filterCasks: nil, limit: 10)
+        XCTAssertEqual(hits.first?.name, "ripgrep")
+
+        let descHits = index.searchJSON(query: "highlighting", filterCasks: false, limit: 10)
+        XCTAssertEqual(descHits.first?.name, "bat")
+
+        let installed = index.installedPackages()
+        XCTAssertEqual(installed.map(\.name), ["ripgrep"])
+
+        let cacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upkeep_test_catalog_\(ProcessInfo.processInfo.processIdentifier).bin")
+        let emptyPrefix = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upkeep_test_prefix_\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.createDirectory(at: emptyPrefix, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: cacheURL)
+            try? FileManager.default.removeItem(at: emptyPrefix)
+        }
+
+        XCTAssertTrue(index.saveBinaryCache(path: cacheURL.path))
+        let reloaded = UpkeepEngine.RustBrewIndex()
+        XCTAssertEqual(reloaded.loadBinaryCache(path: cacheURL.path, prefix: emptyPrefix.path), 3)
+        XCTAssertEqual(reloaded.searchJSON(query: "rg", filterCasks: nil, limit: 10).first?.name, "ripgrep")
     }
 }

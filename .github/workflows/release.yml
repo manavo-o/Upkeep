@@ -42,9 +42,9 @@ jobs:
           export UPKEEP_VERSION="${UPKEEP_VERSION#v}"
           ./Scripts/build-app.sh
 
-      - name: Run Swift self-tests
+      - name: Run Swift tests
         run: |
-          ./.build/release/UpkeepSelfTest
+          swift test --disable-sandbox
 
       - name: Package Release Archive
         run: |

@@ -1,5 +1,6 @@
 use crate::{
     calculate_path_size_accurate_with_scratch, cstr_to_str, eq_or_starts_with_sep,
+    extract_xml_plist_int, extract_xml_plist_string, is_dir_children_stale_bulk,
     is_protected_path, read_bundle_id, string_to_cstr, worker_pool, BulkScratch,
 };
 use rayon::prelude::*;
@@ -551,6 +552,7 @@ fn has_live_singleton_lock(app_dir: &Path) -> bool {
 
 /// Deep staleness check (Mole 2026-11-09 parity): verifies both the directory's own mtime and
 /// direct children (bounded to 64 entries) are older than `cutoff`.
+/// Uses a single `getattrlistbulk(ATTR_CMN_MODTIME)` syscall on macOS instead of up to 64 `lstat`s.
 fn is_dir_stale_deep(path: &Path, cutoff: SystemTime) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -562,6 +564,11 @@ fn is_dir_stale_deep(path: &Path, cutoff: SystemTime) -> bool {
         return false;
     }
     if meta.is_dir() {
+        if let Ok(dur) = cutoff.duration_since(SystemTime::UNIX_EPOCH) {
+            if let Some(stale) = is_dir_children_stale_bulk(path, dur.as_secs() as i64) {
+                return stale;
+            }
+        }
         let Ok(entries) = fs::read_dir(path) else {
             return false;
         };
@@ -1329,14 +1336,24 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
             for entry in entries.flatten() {
                 let dev_dir = entry.path();
                 let plist_path = dev_dir.join("device.plist");
-                let Ok(parsed) = plist::from_file::<_, SimDevicePlist>(&plist_path) else {
+                let Ok(bytes) = fs::read(&plist_path) else {
                     continue;
                 };
-                if parsed.state != Some(1) {
+                let (sim_state, sim_name) = if !bytes.starts_with(b"bplist00") {
+                    (
+                        extract_xml_plist_int(&bytes, b"<key>state</key>"),
+                        extract_xml_plist_string(&bytes, b"<key>name</key>"),
+                    )
+                } else {
+                    match plist::from_bytes::<SimDevicePlist>(&bytes) {
+                        Ok(p) => (p.state, p.name),
+                        Err(_) => continue,
+                    }
+                };
+                if sim_state != Some(1) {
                     continue;
                 }
-                let dev_label = parsed
-                    .name
+                let dev_label = sim_name
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
                 for &(sub_rel, sub_label) in &[
@@ -2125,14 +2142,20 @@ pub(crate) fn scan_cleaner_internal() -> CleanerScanPayload {
                 if !lower.ends_with(".plist") || lower.starts_with("com.apple.") {
                     continue;
                 }
-                let Ok(parsed) = plist::from_file::<_, SystemLaunchPlist>(&p) else {
+                let Ok(bytes) = fs::read(&p) else {
                     continue; // fail closed on unreadable/root-only plists
                 };
-                let program = parsed
-                    .program
-                    .as_deref()
-                    .or_else(|| parsed.program_arguments.as_ref().and_then(|v| v.first()).map(String::as_str));
-                let Some(prog_path) = program else {
+                let program: Option<String> = if !bytes.starts_with(b"bplist00") {
+                    extract_xml_plist_string(&bytes, b"<key>Program</key>")
+                        .or_else(|| extract_xml_plist_string(&bytes, b"<key>ProgramArguments</key>"))
+                } else {
+                    plist::from_bytes::<SystemLaunchPlist>(&bytes).ok().and_then(|parsed| {
+                        parsed.program.or_else(|| {
+                            parsed.program_arguments.and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
+                        })
+                    })
+                };
+                let Some(prog_path) = program.as_deref() else {
                     continue;
                 };
                 if !prog_path.starts_with('/')
@@ -2316,20 +2339,12 @@ pub(crate) fn clean_paths_internal(
 
 #[no_mangle]
 pub extern "C" fn upkeep_scan_cleaner_json() -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let payload = scan_cleaner_internal();
-        string_to_cstr(
-            serde_json::to_string(&payload).unwrap_or_else(|_| {
-                "{\"total_bytes\":0,\"selected_bytes\":0,\"item_count\":0,\"scan_duration_ms\":0,\"categories\":[]}".into()
-            }),
-        )
-    });
-    result.unwrap_or_else(|_| {
-        string_to_cstr(
-            "{\"total_bytes\":0,\"selected_bytes\":0,\"item_count\":0,\"scan_duration_ms\":0,\"categories\":[]}"
-                .to_string(),
-        )
-    })
+    let payload = scan_cleaner_internal();
+    string_to_cstr(
+        serde_json::to_string(&payload).unwrap_or_else(|_| {
+            "{\"total_bytes\":0,\"selected_bytes\":0,\"item_count\":0,\"scan_duration_ms\":0,\"categories\":[]}".into()
+        }),
+    )
 }
 
 #[no_mangle]
@@ -2337,24 +2352,16 @@ pub extern "C" fn upkeep_clean_paths_json(
     paths_json_utf8: *const c_char,
     dry_run: bool,
 ) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let raw = cstr_to_str(paths_json_utf8);
-        let paths: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let tmpdir = std::env::var("TMPDIR").unwrap_or_default();
-        let payload = clean_paths_internal(paths, dry_run, &home, &tmpdir);
-        string_to_cstr(
-            serde_json::to_string(&payload).unwrap_or_else(|_| {
-                "{\"reclaimed_bytes\":0,\"removed_count\":0,\"failed_items\":[],\"duration_ms\":0,\"dry_run\":true}".into()
-            }),
-        )
-    });
-    result.unwrap_or_else(|_| {
-        string_to_cstr(
-            "{\"reclaimed_bytes\":0,\"removed_count\":0,\"failed_items\":[],\"duration_ms\":0,\"dry_run\":true}"
-                .to_string(),
-        )
-    })
+    let raw = cstr_to_str(paths_json_utf8);
+    let paths: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let tmpdir = std::env::var("TMPDIR").unwrap_or_default();
+    let payload = clean_paths_internal(paths, dry_run, &home, &tmpdir);
+    string_to_cstr(
+        serde_json::to_string(&payload).unwrap_or_else(|_| {
+            "{\"reclaimed_bytes\":0,\"removed_count\":0,\"failed_items\":[],\"duration_ms\":0,\"dry_run\":true}".into()
+        }),
+    )
 }
 
 #[cfg(test)]

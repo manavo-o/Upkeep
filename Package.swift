@@ -15,8 +15,7 @@ let package = Package(
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "Upkeep", targets: ["Upkeep"]),
-        .executable(name: "UpkeepSelfTest", targets: ["UpkeepSelfTest"])
+        .executable(name: "Upkeep", targets: ["Upkeep"])
     ],
     targets: [
         .systemLibrary(name: "CUpkeepCore", path: "Frameworks/include"),
@@ -36,10 +35,10 @@ let package = Package(
             dependencies: ["UpkeepCore"],
             path: "Sources/UpkeepAppEntry"
         ),
-        .executableTarget(
-            name: "UpkeepSelfTest",
+        .testTarget(
+            name: "UpkeepTests",
             dependencies: ["UpkeepCore"],
-            path: "Sources/UpkeepSelfTest"
+            path: "Tests/UpkeepTests"
         )
     ]
 )

@@ -26,12 +26,12 @@ Upkeep starts in the menu bar without opening a window or adding a Dock icon. Th
 
 Homebrew is optional and enables package browsing, package commands, and Homebrew cask removal. Cleaner and Uninstaller’s native removal workflow work with the bundled engine, without installing Mole or Rust separately.
 
-## New in 1.6.2
+## New in 1.6.3
 
-- Caffeinate updates the countdown only where it’s visible. Idle memory recovery waits for active work to finish without polling.
-- Homebrew cancels searches as you change the query and keeps just the recent output in memory during interactive package operations.
-- Uninstaller shows app names before calculating bundle sizes and shares the scan when requests overlap.
-- Building from source requires the Rust toolchain. The download already includes the Rust core.
+- Homebrew search uses ARM64 NEON bitmask pre-filtering, zero-copy `mmap` catalog caching, and packed binary FFI.
+- Cleaner and Uninstaller sizing skips empty folders with `ATTR_DIR_ENTRYCOUNT`, uses `open`-first APFS walks with wide-tree work-stealing, and accelerates staleness and plist checks.
+- Accessibility permission prompts register `Upkeep.app` directly, and `UpkeepSelfTest` has been replaced with `swift test`.
+- Source builds support optional Profile-Guided Optimization (`UPKEEP_PGO`) for the Rust core.
 
 ## What you can do
 
@@ -151,24 +151,14 @@ Upkeep requires the Rust core for every build. When invoking SwiftPM directly, r
 
 ### Run the checks
 
-Run these from the repository root after building. The main Swift self-test expects Homebrew on the machine and uses disposable temporary files to test Cleaner deletion.
+Run these from the repository root after building.
 
 ```sh
 cargo test --manifest-path rust/upkeep_core/Cargo.toml
-./.build/release/UpkeepSelfTest
-./.build/release/UpkeepSelfTest --status-menu
+swift test
 ```
 
-The status menu mode exercises the AppKit menu. To test idle process handoff in a logged-in macOS desktop session, run the opt-in memory recovery test.
-
-```sh
-recovery_results="$(mktemp -d)"
-UPKEEP_MEMORY_TEST_DIRECTORY="$recovery_results" ./.build/release/UpkeepSelfTest --memory-recovery
-```
-
-The replacement process writes `result.json` shortly after the original command exits. Check `"$recovery_results/result.json"` for `"passed": true`.
-
-The [release workflow](.github/workflows/release.yml) tests the Rust core, builds Upkeep, runs the main Swift self-test, and packages `Upkeep-v*.zip`. Builds from `v*` tags publish the archive to GitHub Releases. CI uses ad-hoc signing.
+The [release workflow](.github/workflows/release.yml) tests the Rust core, builds Upkeep, runs Swift unit tests, and packages `Upkeep-v*.zip`. Builds from `v*` tags publish the archive to GitHub Releases. CI uses ad-hoc signing.
 
 ## Architecture
 
@@ -181,7 +171,7 @@ Swift 6, SwiftUI, and AppKit implement the status menu, the settings window, and
 | [Services](Sources/Upkeep/Services) | Power and input control, Homebrew execution, cleanup and removal, and updates. |
 | [UI](Sources/Upkeep/UI) | Settings navigation and search, shared controls, and floating panels. |
 | [Rust core](rust/upkeep_core) | Cleaner rules, macOS bulk directory sizing, app discovery, and ranked package search. |
-| [Build scripts](Scripts) and [self-tests](Sources/UpkeepSelfTest) | App packaging, Rust integration, and regression checks. |
+| [Build scripts](Scripts) and [tests](Tests/UpkeepTests) | App packaging, Rust integration, and unit tests. |
 
 Upkeep can evict the in-memory Homebrew index during idle periods and reload it from `catalog.bin` when needed. If memory use stays above its idle budget, Upkeep can replace its idle process to release framework caches. It hands off ordinary Caffeinate assertions before the old process exits. Open or minimized windows, tracked menus, Clean Keys, an engaged closed-lid helper, and maintenance operations defer process recovery.
 

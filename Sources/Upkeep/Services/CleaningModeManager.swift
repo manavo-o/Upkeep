@@ -131,6 +131,17 @@ public final class CleaningModeManager {
     }
 
     public func openAccessibilitySettings() {
+        // Register the running Upkeep.app bundle directly with macOS Accessibility TCC
+        // so System Settings lists Upkeep itself before opening the pane.
+        if !hasAccessibility {
+            hasPromptedThisSession = true
+            let trusted = Self.hasAccessibilityPermission(prompt: true)
+            hasAccessibility = trusted
+            if trusted {
+                permissionDenied = false
+                return
+            }
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
