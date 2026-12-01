@@ -599,12 +599,12 @@ public struct UninstallerAppRow: View {
     }
 }
 
-/// Native macOS App Icon renderer with NSCache-backed asynchronous NSWorkspace icon lookup.
+/// Native macOS App Icon renderer with NSCache-backed asynchronous pre-rasterized 64x64px CGImage thumbnails.
 public struct AppIconView: View {
-    private static let iconCache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
+    private static let iconCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
         cache.countLimit = 128
-        cache.totalCostLimit = 8 * 1024 * 1024 // 8 MB cap
+        cache.totalCostLimit = 4 * 1024 * 1024 // 4 MB cap (~16 KB per 64x64 RGBA8 thumbnail)
         return cache
     }()
 
@@ -615,7 +615,7 @@ public struct AppIconView: View {
     let path: String
     var size: CGFloat = 24
 
-    @State private var loadedIcon: NSImage?
+    @State private var loadedIcon: CGImage?
 
     public init(path: String, size: CGFloat = 24) {
         self.path = path
@@ -627,8 +627,8 @@ public struct AppIconView: View {
 
     public var body: some View {
         Group {
-            if let nsImage = loadedIcon {
-                Image(nsImage: nsImage)
+            if let cgImage = loadedIcon {
+                Image(decorative: cgImage, scale: 2.0)
                     .resizable()
                     .interpolation(.high)
                     .frame(width: size, height: size)
@@ -648,19 +648,32 @@ public struct AppIconView: View {
                 return
             }
             let targetPath = path
-            let icon: NSImage? = await Task.detached(priority: .userInitiated) {
+            let icon: CGImage? = await Task.detached(priority: .userInitiated) {
                 guard FileManager.default.fileExists(atPath: targetPath) else { return nil }
                 let rawIcon = NSWorkspace.shared.icon(forFile: targetPath)
-                // Downscale to 84x84pt (2x retina for 42pt max) to avoid caching 1024x1024 bitmaps
-                let thumbSize = NSSize(width: 84, height: 84)
-                let thumb = NSImage(size: thumbSize, flipped: false) { rect in
-                    rawIcon.draw(in: rect)
-                    return true
-                }
-                return thumb
+                let px = 64
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue
+                    | CGImageAlphaInfo.premultipliedFirst.rawValue
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: px,
+                    height: px,
+                    bitsPerComponent: 8,
+                    bytesPerRow: px * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                ) else { return nil }
+                ctx.interpolationQuality = .high
+                let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = nsCtx
+                rawIcon.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+                NSGraphicsContext.restoreGraphicsState()
+                return ctx.makeImage()
             }.value
             if let icon {
-                Self.iconCache.setObject(icon, forKey: key)
+                Self.iconCache.setObject(icon, forKey: key, cost: 64 * 64 * 4)
                 loadedIcon = icon
             }
         }

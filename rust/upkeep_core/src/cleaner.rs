@@ -1,7 +1,8 @@
 use crate::{
     calculate_path_size_accurate_with_scratch, cstr_to_str, eq_or_starts_with_sep,
     extract_xml_plist_int, extract_xml_plist_string, is_dir_children_stale_bulk,
-    is_protected_path, read_bundle_id, string_to_cstr, worker_pool, BulkScratch,
+    is_protected_path, read_bundle_id, string_to_cstr, worker_pool, write_bin_opt_str,
+    write_bin_str, BulkScratch, UpkeepBinaryBuffer,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1052,12 +1053,369 @@ fn validate_clean_target_with_roots(path: &Path, roots: &CleanRoots) -> Result<b
     Ok(false)
 }
 
+#[cfg(target_os = "macos")]
+mod fast_unlink {
+    use super::worker_pool;
+    use rayon::prelude::*;
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    const O_RDONLY: c_int = 0x0000;
+    const O_NOFOLLOW: c_int = 0x0100;
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    const O_CLOEXEC: c_int = 0x0100_0000;
+    const AT_REMOVEDIR: c_int = 0x0080;
+
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const VDIR: u32 = 2;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttributeSet {
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttrReference {
+        attr_dataoffset: i32,
+        attr_length: u32,
+    }
+
+    extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn unlinkat(dirfd: c_int, path: *const c_char, flag: c_int) -> c_int;
+        fn getattrlistbulk(
+            dirfd: c_int,
+            attrlist: *mut AttrList,
+            attrbuf: *mut c_void,
+            bufsize: usize,
+            options: u64,
+        ) -> c_int;
+    }
+
+    fn unlink_dir_fd(dirfd: c_int, depth: u8, buf: &mut [u8]) -> Result<(), String> {
+        let mut attrlist = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut subdirs: Vec<CString> = Vec::new();
+        let mut first_err: Option<std::io::Error> = None;
+
+        loop {
+            let count = unsafe {
+                getattrlistbulk(
+                    dirfd,
+                    &mut attrlist,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if count <= 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..count {
+                if offset + 4 > buf.len() {
+                    break;
+                }
+                let entry_len =
+                    u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+                if entry_len == 0 || offset + entry_len > buf.len() {
+                    break;
+                }
+                let entry = &buf[offset..offset + entry_len];
+                let mut field = 4usize;
+                if field + std::mem::size_of::<AttributeSet>() > entry.len() {
+                    offset += entry_len;
+                    continue;
+                }
+                let returned: AttributeSet = unsafe {
+                    std::ptr::read_unaligned(entry.as_ptr().add(field) as *const AttributeSet)
+                };
+                field += std::mem::size_of::<AttributeSet>();
+
+                let mut name_bytes: &[u8] = &[];
+                if returned.commonattr & ATTR_CMN_NAME != 0
+                    && field + std::mem::size_of::<AttrReference>() <= entry.len()
+                {
+                    let start_field = field;
+                    let r: AttrReference = unsafe {
+                        std::ptr::read_unaligned(entry.as_ptr().add(field) as *const AttrReference)
+                    };
+                    field += std::mem::size_of::<AttrReference>();
+                    let s = start_field.wrapping_add(r.attr_dataoffset as usize);
+                    let l = r.attr_length as usize;
+                    if s < entry.len() && s + l <= entry.len() && l > 0 {
+                        name_bytes = entry[s..s + l].strip_suffix(&[0]).unwrap_or(&entry[s..s + l]);
+                    }
+                }
+                let mut obj_type = 0u32;
+                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 && field + 4 <= entry.len() {
+                    obj_type = u32::from_ne_bytes(entry[field..field + 4].try_into().unwrap());
+                }
+
+                if !name_bytes.is_empty() && name_bytes != b"." && name_bytes != b".." {
+                    if let Ok(cname) = CString::new(name_bytes) {
+                        if obj_type == VDIR {
+                            subdirs.push(cname);
+                        } else if unsafe { unlinkat(dirfd, cname.as_ptr(), 0) } != 0 {
+                            if first_err.is_none() {
+                                first_err = Some(std::io::Error::last_os_error());
+                            }
+                        }
+                    }
+                }
+                offset += entry_len;
+            }
+        }
+
+        for sub in subdirs {
+            if depth < 16 {
+                let child_fd = unsafe {
+                    openat(
+                        dirfd,
+                        sub.as_ptr(),
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    )
+                };
+                if child_fd >= 0 {
+                    let res = unlink_dir_fd(child_fd, depth + 1, buf);
+                    unsafe { close(child_fd) };
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(std::io::Error::other(e));
+                        }
+                    }
+                }
+                if unsafe { unlinkat(dirfd, sub.as_ptr(), AT_REMOVEDIR) } != 0 {
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::last_os_error());
+                    }
+                }
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Parallel `openat` + `getattrlistbulk` + `unlinkat` directory remover for APFS.
+    pub(super) fn remove_dir_all_fast_parallel(path: &Path) -> Result<(), String> {
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return std::fs::remove_dir_all(path).map_err(|e| e.to_string());
+        };
+        let fd = unsafe {
+            open(
+                cpath.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return std::fs::remove_dir_all(path).map_err(|e| e.to_string());
+        }
+
+        // Fan out top-level subdirectories across `worker_pool()` when >= 4 subdirs exist.
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut attrlist = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut top_subdirs: Vec<PathBuf> = Vec::new();
+        let mut first_err: Option<String> = None;
+
+        loop {
+            let count = unsafe {
+                getattrlistbulk(
+                    fd,
+                    &mut attrlist,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if count <= 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..count {
+                if offset + 4 > buf.len() {
+                    break;
+                }
+                let entry_len =
+                    u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+                if entry_len == 0 || offset + entry_len > buf.len() {
+                    break;
+                }
+                let entry = &buf[offset..offset + entry_len];
+                let mut field = 4usize;
+                if field + std::mem::size_of::<AttributeSet>() > entry.len() {
+                    offset += entry_len;
+                    continue;
+                }
+                let returned: AttributeSet = unsafe {
+                    std::ptr::read_unaligned(entry.as_ptr().add(field) as *const AttributeSet)
+                };
+                field += std::mem::size_of::<AttributeSet>();
+                let mut name_bytes: &[u8] = &[];
+                if returned.commonattr & ATTR_CMN_NAME != 0
+                    && field + std::mem::size_of::<AttrReference>() <= entry.len()
+                {
+                    let start_field = field;
+                    let r: AttrReference = unsafe {
+                        std::ptr::read_unaligned(entry.as_ptr().add(field) as *const AttrReference)
+                    };
+                    field += std::mem::size_of::<AttrReference>();
+                    let s = start_field.wrapping_add(r.attr_dataoffset as usize);
+                    let l = r.attr_length as usize;
+                    if s < entry.len() && s + l <= entry.len() && l > 0 {
+                        name_bytes = entry[s..s + l].strip_suffix(&[0]).unwrap_or(&entry[s..s + l]);
+                    }
+                }
+                let mut obj_type = 0u32;
+                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 && field + 4 <= entry.len() {
+                    obj_type = u32::from_ne_bytes(entry[field..field + 4].try_into().unwrap());
+                }
+                if !name_bytes.is_empty() && name_bytes != b"." && name_bytes != b".." {
+                    if obj_type == VDIR {
+                        if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+                            top_subdirs.push(path.join(name_str));
+                        }
+                    } else if let Ok(cname) = CString::new(name_bytes) {
+                        if unsafe { unlinkat(fd, cname.as_ptr(), 0) } != 0 && first_err.is_none() {
+                            first_err = Some(std::io::Error::last_os_error().to_string());
+                        }
+                    }
+                }
+                offset += entry_len;
+            }
+        }
+        unsafe { close(fd) };
+
+        if top_subdirs.len() >= 4 {
+            let par_err: Option<String> = worker_pool().install(|| {
+                top_subdirs
+                    .into_par_iter()
+                    .map_init(
+                        || vec![0u8; 64 * 1024],
+                        |wbuf, sub| {
+                            let Ok(csub) = CString::new(sub.as_os_str().as_bytes()) else {
+                                return std::fs::remove_dir_all(&sub).err().map(|e| e.to_string());
+                            };
+                            let sfd = unsafe {
+                                open(
+                                    csub.as_ptr(),
+                                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                                )
+                            };
+                            if sfd >= 0 {
+                                let r = unlink_dir_fd(sfd, 0, wbuf);
+                                unsafe { close(sfd) };
+                                let rm = std::fs::remove_dir(&sub).err().map(|e| e.to_string());
+                                r.err().or(rm)
+                            } else {
+                                std::fs::remove_dir_all(&sub).err().map(|e| e.to_string())
+                            }
+                        },
+                    )
+                    .flatten()
+                    .find_any(|_| true)
+            });
+            if first_err.is_none() {
+                first_err = par_err;
+            }
+        } else {
+            for sub in top_subdirs {
+                let Ok(csub) = CString::new(sub.as_os_str().as_bytes()) else {
+                    if let Err(e) = std::fs::remove_dir_all(&sub) {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                    continue;
+                };
+                let sfd = unsafe {
+                    open(
+                        csub.as_ptr(),
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    )
+                };
+                if sfd >= 0 {
+                    let r = unlink_dir_fd(sfd, 0, &mut buf);
+                    unsafe { close(sfd) };
+                    if let Err(e) = r {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    if let Err(e) = std::fs::remove_dir(&sub) {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final rmdir (or fallback remove_dir_all if depth > 16 left anything nested)
+        if let Err(_) = std::fs::remove_dir(path) {
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+        }
+        match first_err {
+            Some(e) if path.exists() => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn remove_entry_safely(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || meta.is_file() {
         fs::remove_file(path).map_err(|e| e.to_string())
     } else if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| e.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            return fast_unlink::remove_dir_all_fast_parallel(path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::remove_dir_all(path).map_err(|e| e.to_string())
+        }
     } else {
         Ok(())
     }
@@ -2345,6 +2703,42 @@ pub extern "C" fn upkeep_scan_cleaner_json() -> *mut c_char {
             "{\"total_bytes\":0,\"selected_bytes\":0,\"item_count\":0,\"scan_duration_ms\":0,\"categories\":[]}".into()
         }),
     )
+}
+
+/// Zero-JSON packed binary FFI for Cleaner dry-run scan.
+#[no_mangle]
+pub extern "C" fn upkeep_scan_cleaner_bin() -> UpkeepBinaryBuffer {
+    let payload = scan_cleaner_internal();
+    let mut out = Vec::with_capacity(64 + payload.item_count * 160);
+    out.extend_from_slice(&payload.total_bytes.to_le_bytes());
+    out.extend_from_slice(&payload.selected_bytes.to_le_bytes());
+    out.extend_from_slice(&(payload.item_count as u32).to_le_bytes());
+    out.extend_from_slice(&payload.scan_duration_ms.to_le_bytes());
+    out.extend_from_slice(&(payload.categories.len() as u32).to_le_bytes());
+    for cat in &payload.categories {
+        write_bin_str(&mut out, &cat.id);
+        write_bin_str(&mut out, &cat.title);
+        out.extend_from_slice(&cat.total_bytes.to_le_bytes());
+        out.extend_from_slice(&(cat.items.len() as u32).to_le_bytes());
+        for item in &cat.items {
+            out.extend_from_slice(&item.size_bytes.to_le_bytes());
+            let mut flags = 0u8;
+            if item.default_selected {
+                flags |= 1 << 0;
+            }
+            if item.requires_admin {
+                flags |= 1 << 1;
+            }
+            out.push(flags);
+            write_bin_str(&mut out, &item.id);
+            write_bin_str(&mut out, &item.category);
+            write_bin_str(&mut out, &item.name);
+            write_bin_str(&mut out, &item.path);
+            write_bin_str(&mut out, &item.display_path);
+            write_bin_opt_str(&mut out, item.holdback_reason.as_deref());
+        }
+    }
+    UpkeepBinaryBuffer::from_vec(out)
 }
 
 #[no_mangle]

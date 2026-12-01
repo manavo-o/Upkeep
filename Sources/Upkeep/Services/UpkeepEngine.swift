@@ -507,122 +507,237 @@ public enum UpkeepEngine {
         }
     }
 
-    /// Parallel Rust Uninstaller inspector (Mole-parity leftovers + APFS sizes + Caskroom match).
+    // MARK: - Persistent APFS Directory-Size Cache (FSEvents-Coherent)
+
+    @discardableResult
+    public static func loadSizeCache(path: String) -> Int {
+        Int(path.withCString { upkeep_size_cache_load($0) })
+    }
+
+    @discardableResult
+    public static func saveSizeCache(path: String) -> Bool {
+        path.withCString { upkeep_size_cache_save($0) }
+    }
+
+    public static func setSizeCacheFSEventsActive(_ active: Bool) {
+        upkeep_size_cache_set_fsevents_active(active)
+    }
+
+    public static func invalidateSizeCachePrefix(_ path: String) {
+        path.withCString { upkeep_size_cache_invalidate_prefix($0) }
+    }
+
+    public static func clearSizeCache() {
+        upkeep_size_cache_clear()
+    }
+
+    /// Parallel Rust Uninstaller inspector (Mole-parity leftovers + APFS sizes + Caskroom match)
+    /// decoded via zero-JSON packed binary FFI.
     public static func inspectAppForUninstallRust(
         app: MoleInstalledApp,
         brewPrefix: String = "/opt/homebrew"
     ) async -> UninstallInspection? {
         return await Task.detached(priority: .userInitiated) {
-            struct WireLeftover: Decodable {
-                let path: String
-                let display_path: String
-                let category: String
-                let size_bytes: UInt64
-                let is_system: Bool?
-                let default_selected: Bool?
-                let holdback_reason: String?
-            }
-            struct WirePayload: Decodable {
-                let leftovers: [WireLeftover]
-                let homebrew_cask_token: String?
-                let has_sibling_app: Bool?
-                let official_uninstaller_vendor: String?
-            }
-
-            let rawPtr: UnsafeMutablePointer<CChar>? = app.name.withCString { namePtr in
+            let buf: UpkeepBinaryBuffer = app.name.withCString { namePtr in
                 (app.bundleId ?? "").withCString { bidPtr in
                     app.path.withCString { pathPtr in
                         brewPrefix.withCString { prefixPtr in
-                            upkeep_inspect_app_uninstall_json(namePtr, bidPtr, pathPtr, prefixPtr)
+                            upkeep_inspect_app_uninstall_bin(namePtr, bidPtr, pathPtr, prefixPtr)
                         }
                     }
                 }
             }
-            guard let rawPtr else { return nil }
-            defer { upkeep_string_free(rawPtr) }
-            guard let decoded = decodeRustJSON(WirePayload.self, from: rawPtr) else {
-                return nil
+            defer { upkeep_buffer_free(buf) }
+            guard let ptr = buf.ptr, buf.len >= 9 else { return nil }
+            let raw = UnsafeRawBufferPointer(start: ptr, count: buf.len)
+            var cursor = 0
+
+            @inline(__always)
+            func readU8() -> UInt8? {
+                guard cursor + 1 <= buf.len else { return nil }
+                let v = ptr[cursor]
+                cursor += 1
+                return v
             }
-            let leftovers = decoded.leftovers.map {
-                UninstallLeftoverItem(
-                    path: $0.path,
-                    displayPath: $0.display_path,
-                    category: $0.category,
-                    sizeBytes: Int64($0.size_bytes),
-                    isSystem: $0.is_system ?? false,
-                    defaultSelected: $0.default_selected ?? true,
-                    holdbackReason: $0.holdback_reason
-                )
+            @inline(__always)
+            func readU32() -> UInt32? {
+                guard cursor + 4 <= buf.len else { return nil }
+                let v = raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self).littleEndian
+                cursor += 4
+                return v
+            }
+            @inline(__always)
+            func readU64() -> UInt64? {
+                guard cursor + 8 <= buf.len else { return nil }
+                let v = raw.loadUnaligned(fromByteOffset: cursor, as: UInt64.self).littleEndian
+                cursor += 8
+                return v
+            }
+            @inline(__always)
+            func readString() -> String? {
+                guard cursor + 2 <= buf.len else { return nil }
+                let len = Int(raw.loadUnaligned(fromByteOffset: cursor, as: UInt16.self).littleEndian)
+                cursor += 2
+                guard cursor + len <= buf.len else { return nil }
+                let s = len == 0 ? "" : String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: cursor), count: len), as: UTF8.self)
+                cursor += len
+                return s
+            }
+            @inline(__always)
+            func readOptString() -> String?? {
+                guard cursor + 2 <= buf.len else { return nil }
+                let rawLen = raw.loadUnaligned(fromByteOffset: cursor, as: UInt16.self).littleEndian
+                cursor += 2
+                if rawLen == UInt16.max { return .some(nil) }
+                let len = Int(rawLen)
+                guard cursor + len <= buf.len else { return nil }
+                let s = len == 0 ? "" : String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: cursor), count: len), as: UTF8.self)
+                cursor += len
+                return .some(s)
+            }
+
+            guard let topFlags = readU8(),
+                  let caskOpt = readOptString(),
+                  let vendorOpt = readOptString(),
+                  let count = readU32() else { return nil }
+            let hasSiblingApp = (topFlags & 0x01) != 0
+
+            var leftovers: [UninstallLeftoverItem] = []
+            leftovers.reserveCapacity(Int(count))
+            for _ in 0..<Int(count) {
+                guard let sizeBytes = readU64(),
+                      let flags = readU8(),
+                      let path = readString(),
+                      let displayPath = readString(),
+                      let category = readString(),
+                      let holdbackOpt = readOptString() else { break }
+                leftovers.append(UninstallLeftoverItem(
+                    path: path,
+                    displayPath: displayPath,
+                    category: category,
+                    sizeBytes: Int64(clamping: sizeBytes),
+                    isSystem: (flags & 0x01) != 0,
+                    defaultSelected: (flags & 0x02) != 0,
+                    holdbackReason: holdbackOpt
+                ))
             }
             return UninstallInspection(
                 app: app,
                 leftovers: leftovers,
-                homebrewCaskToken: decoded.homebrew_cask_token,
-                hasSiblingApp: decoded.has_sibling_app ?? false,
-                officialUninstallerVendor: decoded.official_uninstaller_vendor
+                homebrewCaskToken: caskOpt,
+                hasSiblingApp: hasSiblingApp,
+                officialUninstallerVendor: vendorOpt
             )
         }.value
     }
 
-    /// Comprehensive native macOS Cleaner dry-run scanner (~50-150ms via Rust getattrlistbulk + Rayon).
+    /// Comprehensive native macOS Cleaner dry-run scanner via Rust getattrlistbulk + Rayon
+    /// and zero-JSON packed binary FFI.
     public static func scanCleanerNative() async -> CleanerScanResult {
         return await Task.detached(priority: .userInitiated) {
-            struct WireCleanerItem: Decodable {
-                let id: String
-                let category: String
-                let name: String
-                let path: String
-                let display_path: String
-                let size_bytes: UInt64
-                let default_selected: Bool
-                let holdback_reason: String?
-                let requires_admin: Bool?
-            }
-            struct WireCleanerCategory: Decodable {
-                let id: String
-                let title: String
-                let total_bytes: UInt64
-                let items: [WireCleanerItem]
-            }
-            struct WireCleanerPayload: Decodable {
-                let total_bytes: UInt64
-                let selected_bytes: UInt64
-                let item_count: Int
-                let scan_duration_ms: UInt64
-                let categories: [WireCleanerCategory]
-            }
-            guard let rawPtr = upkeep_scan_cleaner_json() else {
+            let buf = upkeep_scan_cleaner_bin()
+            defer { upkeep_buffer_free(buf) }
+            guard let ptr = buf.ptr, buf.len >= 32 else {
                 return CleanerScanResult.empty
             }
-            defer { upkeep_string_free(rawPtr) }
-            guard let payload = decodeRustJSON(WireCleanerPayload.self, from: rawPtr) else {
+            let raw = UnsafeRawBufferPointer(start: ptr, count: buf.len)
+            var cursor = 0
+
+            @inline(__always)
+            func readU8() -> UInt8? {
+                guard cursor + 1 <= buf.len else { return nil }
+                let v = ptr[cursor]
+                cursor += 1
+                return v
+            }
+            @inline(__always)
+            func readU32() -> UInt32? {
+                guard cursor + 4 <= buf.len else { return nil }
+                let v = raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self).littleEndian
+                cursor += 4
+                return v
+            }
+            @inline(__always)
+            func readU64() -> UInt64? {
+                guard cursor + 8 <= buf.len else { return nil }
+                let v = raw.loadUnaligned(fromByteOffset: cursor, as: UInt64.self).littleEndian
+                cursor += 8
+                return v
+            }
+            @inline(__always)
+            func readString() -> String? {
+                guard cursor + 2 <= buf.len else { return nil }
+                let len = Int(raw.loadUnaligned(fromByteOffset: cursor, as: UInt16.self).littleEndian)
+                cursor += 2
+                guard cursor + len <= buf.len else { return nil }
+                let s = len == 0 ? "" : String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: cursor), count: len), as: UTF8.self)
+                cursor += len
+                return s
+            }
+            @inline(__always)
+            func readOptString() -> String?? {
+                guard cursor + 2 <= buf.len else { return nil }
+                let rawLen = raw.loadUnaligned(fromByteOffset: cursor, as: UInt16.self).littleEndian
+                cursor += 2
+                if rawLen == UInt16.max { return .some(nil) }
+                let len = Int(rawLen)
+                guard cursor + len <= buf.len else { return nil }
+                let s = len == 0 ? "" : String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: cursor), count: len), as: UTF8.self)
+                cursor += len
+                return .some(s)
+            }
+
+            guard let totalBytes = readU64(),
+                  let selectedBytes = readU64(),
+                  let itemCount = readU32(),
+                  let scanDurationMs = readU64(),
+                  let catCount = readU32() else {
                 return CleanerScanResult.empty
             }
-            let categories = payload.categories.map { cat in
-                CleanerCategory(
-                    id: cat.id,
-                    title: cat.title,
-                    totalBytes: Int64(cat.total_bytes),
-                    items: cat.items.map { item in
-                        CleanerItem(
-                            id: item.id,
-                            category: item.category,
-                            name: item.name,
-                            path: item.path,
-                            displayPath: item.display_path,
-                            sizeBytes: Int64(item.size_bytes),
-                            defaultSelected: item.default_selected,
-                            holdbackReason: item.holdback_reason,
-                            requiresAdmin: item.requires_admin ?? false
-                        )
-                    }
-                )
+
+            var categories: [CleanerCategory] = []
+            categories.reserveCapacity(Int(catCount))
+            for _ in 0..<Int(catCount) {
+                guard let catId = readString(),
+                      let catTitle = readString(),
+                      let catTotal = readU64(),
+                      let itemsLen = readU32() else { break }
+                var items: [CleanerItem] = []
+                items.reserveCapacity(Int(itemsLen))
+                for _ in 0..<Int(itemsLen) {
+                    guard let sizeBytes = readU64(),
+                          let flags = readU8(),
+                          let id = readString(),
+                          let category = readString(),
+                          let name = readString(),
+                          let path = readString(),
+                          let displayPath = readString(),
+                          let holdbackOpt = readOptString() else { break }
+                    items.append(CleanerItem(
+                        id: id,
+                        category: category,
+                        name: name,
+                        path: path,
+                        displayPath: displayPath,
+                        sizeBytes: Int64(clamping: sizeBytes),
+                        defaultSelected: (flags & 0x01) != 0,
+                        holdbackReason: holdbackOpt,
+                        requiresAdmin: (flags & 0x02) != 0
+                    ))
+                }
+                categories.append(CleanerCategory(
+                    id: catId,
+                    title: catTitle,
+                    totalBytes: Int64(clamping: catTotal),
+                    items: items
+                ))
             }
+
             return CleanerScanResult(
-                totalBytes: Int64(payload.total_bytes),
-                selectedBytes: Int64(payload.selected_bytes),
-                itemCount: payload.item_count,
-                scanDurationMs: Int(payload.scan_duration_ms),
+                totalBytes: Int64(clamping: totalBytes),
+                selectedBytes: Int64(clamping: selectedBytes),
+                itemCount: Int(itemCount),
+                scanDurationMs: Int(scanDurationMs),
                 categories: categories
             )
         }.value

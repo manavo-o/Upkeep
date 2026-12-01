@@ -101,4 +101,51 @@ final class UpkeepTests: XCTestCase {
         XCTAssertEqual(reloaded.loadBinaryCache(path: cacheURL.path, prefix: emptyPrefix.path), 3)
         XCTAssertEqual(reloaded.searchJSON(query: "rg", filterCasks: nil, limit: 10).first?.name, "ripgrep")
     }
+
+    func testAPFSSizeCacheRoundtripAndInvalidation() {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upkeep_swift_size_cache_\(ProcessInfo.processInfo.processIdentifier)")
+        let sub = root.appendingPathComponent("sub")
+        let cacheFile = root.appendingPathComponent("apfs_size_cache.bin")
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let dataFile = sub.appendingPathComponent("blob.bin")
+        try? Data(repeating: 0xAA, count: 16_384).write(to: dataFile)
+        defer {
+            UpkeepEngine.setSizeCacheFSEventsActive(false)
+            UpkeepEngine.clearSizeCache()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        UpkeepEngine.clearSizeCache()
+        UpkeepEngine.setSizeCacheFSEventsActive(true)
+        let firstSize = UpkeepEngine.calculatePathSize(atPath: sub.path)
+        XCTAssertGreaterThan(firstSize, 0)
+        XCTAssertTrue(UpkeepEngine.saveSizeCache(path: cacheFile.path))
+
+        UpkeepEngine.clearSizeCache()
+        XCTAssertGreaterThanOrEqual(UpkeepEngine.loadSizeCache(path: cacheFile.path), 1)
+        XCTAssertEqual(UpkeepEngine.calculatePathSize(atPath: sub.path), firstSize)
+
+        UpkeepEngine.invalidateSizeCachePrefix(dataFile.path)
+        XCTAssertEqual(UpkeepEngine.calculatePathSize(atPath: sub.path), firstSize)
+    }
+
+    func testBinaryCleanerAndUninstallInspectionFFI() async {
+        let scan = await UpkeepEngine.scanCleanerNative()
+        XCTAssertGreaterThanOrEqual(scan.totalBytes, 0)
+        XCTAssertGreaterThanOrEqual(scan.itemCount, 0)
+
+        let dummyApp = MoleInstalledApp(
+            name: "UpkeepNonexistentAppXYZ",
+            bundleId: "com.example.nonexistent.xyz",
+            source: "Applications",
+            uninstallName: "UpkeepNonexistentAppXYZ",
+            path: "/Applications/UpkeepNonexistentAppXYZ.app",
+            size: 0
+        )
+        let inspection = await UpkeepEngine.inspectAppForUninstallRust(app: dummyApp)
+        XCTAssertNotNil(inspection)
+        XCTAssertEqual(inspection?.hasSiblingApp, false)
+    }
 }

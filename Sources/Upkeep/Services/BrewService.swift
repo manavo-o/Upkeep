@@ -196,6 +196,7 @@ public actor BrewService {
     private var inFlightLoadTask: Task<[BrewPackageItem], Error>? {
         didSet { updateCatalogActivity() }
     }
+    private var backgroundReconcileTask: Task<Void, Never>?
     private var installedCatalogRevision = 0
 
     // Cached full Homebrew API catalog (~15k formulae + casks) for sub-ms remote search without spawning Ruby `brew search`
@@ -373,55 +374,53 @@ public actor BrewService {
         return decoded
     }
 
-    /// Uses Homebrew's own revision, HEAD, pin and cask upgrade rules.
+    /// Fast <5ms Rust-backed installed/outdated loader (stale-while-revalidate).
+    /// Returns immediately from Rust Cellar/Caskroom + mmap catalog.bin on the HUD/search critical path,
+    /// while scheduling a non-blocking background Ruby reconciliation for custom taps/HEAD/cask nuances.
+    /// Pass `forceRefresh: true` to await an authoritative Ruby refresh directly.
     public func loadInstalledAndOutdated(forceRefresh: Bool = false) async throws -> [BrewPackageItem] {
         defer {
             if !Task.isCancelled { scheduleIdleEviction() }
         }
 
         let revision = installedCatalogRevision
+        if !forceRefresh, let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 30 {
+            return catalog
+        }
+
+        if !forceRefresh {
+            let rustIndex = self.rustRemoteIndex
+            let binPath = Self.catalogBinURL.path
+            let fastItems: [BrewPackageItem] = await Task.detached(priority: .userInitiated) {
+                if rustIndex.count > 0 {
+                    rustIndex.refreshLocal()
+                    return rustIndex.installedPackages()
+                }
+                if FileManager.default.fileExists(atPath: binPath),
+                   rustIndex.loadBinaryCache(path: binPath) > 0 {
+                    return rustIndex.installedPackages()
+                }
+                return Self.scanInstalledDirectories()
+            }.value
+
+            try Task.checkCancellation()
+            if installedCatalogRevision == revision {
+                updateLocalCatalog(fastItems)
+                reconcileWithRubyInBackground(revision: revision)
+                return fastItems
+            }
+            return try await loadInstalledAndOutdated(forceRefresh: false)
+        }
+
         let task: Task<[BrewPackageItem], Error>
         if let existing = inFlightLoadTask {
             task = existing
         } else {
-            if !forceRefresh, let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 30 {
-                return catalog
-            }
-
             task = Task {
                 defer {
                     if installedCatalogRevision == revision { inFlightLoadTask = nil }
                 }
-
-                async let installed = Self.brewJSON(InstalledPackages.self, arguments: ["info", "--json=v2", "--installed"])
-                async let outdated = Self.brewJSON(OutdatedPackages.self, arguments: ["outdated", "--json=v2"])
-                let (packages, upgrades) = try await (installed, outdated)
-                let outdatedFormulae = Set(upgrades.formulae.filter { $0.pinned != true }.map(\.name))
-                let outdatedCasks = Set(upgrades.casks.filter { $0.pinned != true }.map(\.name))
-
-                let formulae = packages.formulae.map { formula in
-                    let commandName = formula.fullName ?? formula.name
-                    let installedVersion = formula.linkedKeg ?? formula.installed.map(\.version).max {
-                        $0.localizedStandardCompare($1) == .orderedAscending
-                    }
-                    return BrewPackageItem(
-                        name: formula.name, description: formula.desc ?? "", version: installedVersion ?? "",
-                        isCask: false, isInstalled: true,
-                        isOutdated: !formula.pinned && outdatedFormulae.contains(commandName),
-                        isPinned: formula.pinned, homepage: formula.homepage ?? "", commandName: commandName
-                    )
-                }
-                let casks = packages.casks.map { cask in
-                    BrewPackageItem(
-                        name: cask.token, description: cask.desc ?? "", version: cask.installed ?? "",
-                        isCask: true, isInstalled: true,
-                        isOutdated: cask.pinned != true && outdatedCasks.contains(cask.token),
-                        isPinned: cask.pinned == true, homepage: cask.homepage ?? "", commandName: cask.fullToken
-                    )
-                }
-                let items = (formulae + casks).sorted {
-                    $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                }
+                let items = try await Self.fetchAuthoritativeBrewCatalog()
                 if installedCatalogRevision == revision { updateLocalCatalog(items) }
                 return items
             }
@@ -430,14 +429,68 @@ public actor BrewService {
 
         let result = await task.result
         try Task.checkCancellation()
-        if installedCatalogRevision != revision { return try await loadInstalledAndOutdated() }
+        if installedCatalogRevision != revision { return try await loadInstalledAndOutdated(forceRefresh: true) }
         return try result.get()
+    }
+
+    private static func fetchAuthoritativeBrewCatalog() async throws -> [BrewPackageItem] {
+        async let installed = Self.brewJSON(InstalledPackages.self, arguments: ["info", "--json=v2", "--installed"])
+        async let outdated = Self.brewJSON(OutdatedPackages.self, arguments: ["outdated", "--json=v2"])
+        let (packages, upgrades) = try await (installed, outdated)
+        let outdatedFormulae = Set(upgrades.formulae.filter { $0.pinned != true }.map(\.name))
+        let outdatedCasks = Set(upgrades.casks.filter { $0.pinned != true }.map(\.name))
+
+        let formulae = packages.formulae.map { formula in
+            let commandName = formula.fullName ?? formula.name
+            let installedVersion = formula.linkedKeg ?? formula.installed.map(\.version).max {
+                $0.localizedStandardCompare($1) == .orderedAscending
+            }
+            return BrewPackageItem(
+                name: formula.name, description: formula.desc ?? "", version: installedVersion ?? "",
+                isCask: false, isInstalled: true,
+                isOutdated: !formula.pinned && outdatedFormulae.contains(commandName),
+                isPinned: formula.pinned, homepage: formula.homepage ?? "", commandName: commandName
+            )
+        }
+        let casks = packages.casks.map { cask in
+            BrewPackageItem(
+                name: cask.token, description: cask.desc ?? "", version: cask.installed ?? "",
+                isCask: true, isInstalled: true,
+                isOutdated: cask.pinned != true && outdatedCasks.contains(cask.token),
+                isPinned: cask.pinned == true, homepage: cask.homepage ?? "", commandName: cask.fullToken
+            )
+        }
+        return (formulae + casks).sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func reconcileWithRubyInBackground(revision: Int) {
+        guard backgroundReconcileTask == nil, Self.isInstalled() else { return }
+        backgroundReconcileTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { Task { await self.clearBackgroundReconcileTask() } }
+            guard let items = try? await Self.fetchAuthoritativeBrewCatalog(),
+                  !Task.isCancelled else { return }
+            await self.applyReconciledCatalog(items, expectedRevision: revision)
+        }
+    }
+
+    private func clearBackgroundReconcileTask() {
+        backgroundReconcileTask = nil
+    }
+
+    private func applyReconciledCatalog(_ items: [BrewPackageItem], expectedRevision: Int) {
+        guard installedCatalogRevision == expectedRevision else { return }
+        updateLocalCatalog(items)
     }
 
     private func invalidateInstalledCatalog() {
         installedCatalogRevision += 1
         inFlightLoadTask?.cancel()
         inFlightLoadTask = nil
+        backgroundReconcileTask?.cancel()
+        backgroundReconcileTask = nil
         lastLoadedAt = nil
     }
 

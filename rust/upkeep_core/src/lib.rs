@@ -2,7 +2,6 @@ use memchr::{memchr, memchr2, memmem};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
-use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -10,7 +9,6 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{OnceLock, RwLock};
 
 mod cleaner;
-pub use cleaner::{upkeep_clean_paths_json, upkeep_scan_cleaner_json};
+mod fast_brew_json;
+mod size_cache;
+pub use cleaner::{upkeep_clean_paths_json, upkeep_scan_cleaner_bin, upkeep_scan_cleaner_json};
+pub use size_cache::{
+    upkeep_size_cache_clear, upkeep_size_cache_invalidate_prefix, upkeep_size_cache_load,
+    upkeep_size_cache_save, upkeep_size_cache_set_fsevents_active,
+};
 
 // MARK: - Bounded Dedicated Rayon Worker Pool (Prevents 8–16 Idle OS Threads in Menu-Bar App)
 
@@ -97,7 +101,7 @@ pub struct UpkeepBinaryBuffer {
 
 impl UpkeepBinaryBuffer {
     #[inline]
-    fn from_vec(mut v: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(mut v: Vec<u8>) -> Self {
         let buf = Self {
             ptr: v.as_mut_ptr(),
             len: v.len(),
@@ -108,12 +112,28 @@ impl UpkeepBinaryBuffer {
     }
 
     #[inline]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             ptr: std::ptr::null_mut(),
             len: 0,
             cap: 0,
         }
+    }
+}
+
+#[inline]
+pub(crate) fn write_bin_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let n = bytes.len().min((u16::MAX - 1) as usize);
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..n]);
+}
+
+#[inline]
+pub(crate) fn write_bin_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => write_bin_str(out, v),
+        None => out.extend_from_slice(&u16::MAX.to_le_bytes()),
     }
 }
 
@@ -155,7 +175,7 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 #[inline]
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
         crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
@@ -554,34 +574,6 @@ pub struct BrewSearchIndex {
 }
 
 pub struct BrewSearchCancellation(AtomicBool);
-
-#[derive(Deserialize)]
-struct ApiFormulaVersions {
-    stable: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ApiFormula {
-    name: String,
-    #[serde(default)]
-    desc: Option<String>,
-    #[serde(default)]
-    homepage: Option<String>,
-    versions: Option<ApiFormulaVersions>,
-    #[serde(default)]
-    revision: u32,
-}
-
-#[derive(Deserialize)]
-struct ApiCask {
-    token: String,
-    #[serde(default)]
-    desc: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    homepage: Option<String>,
-}
 
 // Thread-local Matcher ONLY for single-pair `upkeep_fuzzy_score` (never touched by Rayon workers).
 thread_local! {
@@ -1429,15 +1421,19 @@ fn calculate_dir_size_fallback(path: &Path, seen_inodes: &mut HashSet<(u64, u64)
     total
 }
 
-/// Accurate physical disk size using `open`-first (skips redundant `lstat` for directories)
-/// and a scoped `BulkScratch` with work-stealing on wide trees.
+/// Accurate physical disk size using FSEvents-backed cache lookup, `open`-first
+/// (skips redundant `lstat` for directories), and a scoped `BulkScratch` with work-stealing.
 pub(crate) fn calculate_path_size_accurate_with_scratch(
     path: &Path,
     #[allow(unused_variables)] scratch: &mut BulkScratch,
 ) -> u64 {
+    if let Some(cached) = size_cache::lookup(path) {
+        return cached;
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(size) = macos_bulk::calculate_dir_size_bulk_serial(path, scratch) {
+            size_cache::store(path, size);
             return size;
         }
     }
@@ -1453,15 +1449,21 @@ pub(crate) fn calculate_path_size_accurate_with_scratch(
     }
     if meta.is_dir() {
         let mut seen = HashSet::new();
-        return calculate_dir_size_fallback(path, &mut seen);
+        let size = calculate_dir_size_fallback(path, &mut seen);
+        size_cache::store(path, size);
+        return size;
     }
     0
 }
 
 pub(crate) fn calculate_path_size_accurate(path: &Path) -> u64 {
+    if let Some(cached) = size_cache::lookup(path) {
+        return cached;
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(size) = macos_bulk::calculate_dir_size_bulk(path) {
+            size_cache::store(path, size);
             return size;
         }
     }
@@ -1477,159 +1479,14 @@ pub(crate) fn calculate_path_size_accurate(path: &Path) -> u64 {
     }
     if meta.is_dir() {
         let mut seen = HashSet::new();
-        return calculate_dir_size_fallback(path, &mut seen);
+        let size = calculate_dir_size_fallback(path, &mut seen);
+        size_cache::store(path, size);
+        return size;
     }
     0
 }
 
-// MARK: - Streaming JSON Ingestion Directly into Contiguous Byte Slab
-
-struct FormulaStreamSeed<'a> {
-    slab: &'a mut BrewCatalogSlab,
-    installed: &'a mut HashMap<String, BrewPackage>,
-}
-
-impl<'de, 'a> DeserializeSeed<'de> for FormulaStreamSeed<'a> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct FormulaSeqVisitor<'a> {
-            slab: &'a mut BrewCatalogSlab,
-            installed: &'a mut HashMap<String, BrewPackage>,
-        }
-
-        impl<'de, 'a> Visitor<'de> for FormulaSeqVisitor<'a> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a JSON array of Homebrew formulae")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut ver_buf = String::with_capacity(32);
-                while let Some(f) = seq.next_element::<ApiFormula>()? {
-                    let local = self.installed.remove(f.name.as_str());
-                    let api_stable = f.versions.and_then(|v| v.stable).unwrap_or_default();
-                    let api_full: &str = if f.revision > 0 && !api_stable.is_empty() {
-                        ver_buf.clear();
-                        ver_buf.push_str(&api_stable);
-                        ver_buf.push('_');
-                        use std::fmt::Write;
-                        let _ = write!(&mut ver_buf, "{}", f.revision);
-                        ver_buf.as_str()
-                    } else {
-                        api_stable.as_str()
-                    };
-
-                    let (local_ver, is_installed, is_outdated, is_pinned) =
-                        if let Some(loc) = local {
-                            let outdated = !loc.is_pinned
-                                && !loc.version.is_empty()
-                                && !api_full.is_empty()
-                                && cmp_versions_natural(api_full, &loc.version)
-                                    == Ordering::Greater;
-                            (Some(loc.version), true, outdated, loc.is_pinned)
-                        } else {
-                            (None, false, false, false)
-                        };
-
-                    self.slab.push_package(
-                        &f.name,
-                        f.desc.as_deref().unwrap_or(""),
-                        api_full,
-                        f.homepage.as_deref().unwrap_or(""),
-                        local_ver,
-                        false,
-                        is_installed,
-                        is_outdated,
-                        is_pinned,
-                    );
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_seq(FormulaSeqVisitor {
-            slab: self.slab,
-            installed: self.installed,
-        })
-    }
-}
-
-struct CaskStreamSeed<'a> {
-    slab: &'a mut BrewCatalogSlab,
-    installed: &'a mut HashMap<String, BrewPackage>,
-}
-
-impl<'de, 'a> DeserializeSeed<'de> for CaskStreamSeed<'a> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct CaskSeqVisitor<'a> {
-            slab: &'a mut BrewCatalogSlab,
-            installed: &'a mut HashMap<String, BrewPackage>,
-        }
-
-        impl<'de, 'a> Visitor<'de> for CaskSeqVisitor<'a> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a JSON array of Homebrew casks")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while let Some(c) = seq.next_element::<ApiCask>()? {
-                    let local = self.installed.remove(c.token.as_str());
-                    let api_ver = c.version.as_deref().unwrap_or("");
-
-                    let (local_ver, is_installed, is_outdated) = if let Some(loc) = local {
-                        let outdated = !loc.version.is_empty()
-                            && !api_ver.is_empty()
-                            && api_ver != "latest"
-                            && loc.version != "latest"
-                            && api_ver != loc.version
-                            && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater;
-                        (Some(loc.version), true, outdated)
-                    } else {
-                        (None, false, false)
-                    };
-
-                    self.slab.push_package(
-                        &c.token,
-                        c.desc.as_deref().unwrap_or(""),
-                        api_ver,
-                        c.homepage.as_deref().unwrap_or(""),
-                        local_ver,
-                        true,
-                        is_installed,
-                        is_outdated,
-                        false,
-                    );
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_seq(CaskSeqVisitor {
-            slab: self.slab,
-            installed: self.installed,
-        })
-    }
-}
-
-// MARK: - Homebrew Search Index & Direct Disk + API Merging
+// MARK: - Homebrew Search Index & Parallel SIMD JSON + Direct Disk Merging
 
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_new() -> *mut BrewSearchIndex {
@@ -1715,10 +1572,10 @@ fn split_installed_maps(
     (installed_formulae, installed_casks)
 }
 
-fn load_api_readers_internal<R1: Read, R2: Read>(
+fn load_api_slices_internal(
     index: &BrewSearchIndex,
-    formulae_reader: Option<R1>,
-    casks_reader: Option<R2>,
+    formulae_bytes: &[u8],
+    casks_bytes: &[u8],
     prefix: &str,
 ) -> u32 {
     // Release old slab before building the new one to prevent 2x steady-state peak RSS.
@@ -1726,27 +1583,102 @@ fn load_api_readers_internal<R1: Read, R2: Read>(
         *guard = BrewCatalogSlab::default();
     }
 
-    let installed = scan_brew_dirs_internal(prefix);
+    // Parse formula.json, cask.json (SIMD field-skipping), and local Cellar/Caskroom in parallel.
+    let (installed, (formulae_opt, casks_opt)) = worker_pool().install(|| {
+        rayon::join(
+            || scan_brew_dirs_internal(prefix),
+            || {
+                rayon::join(
+                    || {
+                        if formulae_bytes.is_empty() {
+                            None
+                        } else {
+                            fast_brew_json::parse_formulae_fast(formulae_bytes)
+                        }
+                    },
+                    || {
+                        if casks_bytes.is_empty() {
+                            None
+                        } else {
+                            fast_brew_json::parse_casks_fast(casks_bytes)
+                        }
+                    },
+                )
+            },
+        )
+    });
+
     let (mut installed_formulae, mut installed_casks) = split_installed_maps(installed);
+    let est_entries = formulae_opt.as_ref().map_or(0, Vec::len)
+        + casks_opt.as_ref().map_or(0, Vec::len)
+        + installed_formulae.len()
+        + installed_casks.len();
+    let mut slab = BrewCatalogSlab::with_capacity(est_entries.max(64), est_entries * 112);
 
-    let mut slab = BrewCatalogSlab::with_capacity(16_000, 1_800_000);
-
-    if let Some(r1) = formulae_reader {
-        let mut de = serde_json::Deserializer::from_reader(r1);
-        let _ = FormulaStreamSeed {
-            slab: &mut slab,
-            installed: &mut installed_formulae,
+    let mut ver_buf = String::with_capacity(32);
+    if let Some(formulae) = formulae_opt {
+        for f in formulae {
+            let local = installed_formulae.remove(f.name.as_str());
+            let api_full: &str = if f.revision > 0 && !f.stable.is_empty() {
+                ver_buf.clear();
+                ver_buf.push_str(&f.stable);
+                ver_buf.push('_');
+                use std::fmt::Write;
+                let _ = write!(&mut ver_buf, "{}", f.revision);
+                ver_buf.as_str()
+            } else {
+                f.stable.as_str()
+            };
+            let (local_ver, is_installed, is_outdated, is_pinned) = if let Some(loc) = local {
+                let outdated = !loc.is_pinned
+                    && !loc.version.is_empty()
+                    && !api_full.is_empty()
+                    && cmp_versions_natural(api_full, &loc.version) == Ordering::Greater;
+                (Some(loc.version), true, outdated, loc.is_pinned)
+            } else {
+                (None, false, false, false)
+            };
+            slab.push_package(
+                &f.name,
+                &f.desc,
+                api_full,
+                &f.homepage,
+                local_ver,
+                false,
+                is_installed,
+                is_outdated,
+                is_pinned,
+            );
         }
-        .deserialize(&mut de);
     }
 
-    if let Some(r2) = casks_reader {
-        let mut de = serde_json::Deserializer::from_reader(r2);
-        let _ = CaskStreamSeed {
-            slab: &mut slab,
-            installed: &mut installed_casks,
+    if let Some(casks) = casks_opt {
+        for c in casks {
+            let local = installed_casks.remove(c.token.as_str());
+            let api_ver = c.version.as_str();
+            let (local_ver, is_installed, is_outdated) = if let Some(loc) = local {
+                let outdated = !loc.version.is_empty()
+                    && !api_ver.is_empty()
+                    && api_ver != "latest"
+                    && loc.version != "latest"
+                    && api_ver != loc.version
+                    && cmp_versions_natural(api_ver, &loc.version) == Ordering::Greater;
+                (Some(loc.version), true, outdated)
+            } else {
+                (None, false, false)
+            };
+            slab.push_package(
+                &c.token,
+                &c.desc,
+                api_ver,
+                &c.homepage,
+                local_ver,
+                true,
+                is_installed,
+                is_outdated,
+                false,
+            );
         }
-        .deserialize(&mut de);
     }
 
     for (_, pkg) in installed_formulae {
@@ -1764,27 +1696,32 @@ fn load_api_readers_internal<R1: Read, R2: Read>(
     count
 }
 
-fn load_api_slices_internal(
-    index: &BrewSearchIndex,
-    formulae_bytes: &[u8],
-    casks_bytes: &[u8],
-    prefix: &str,
-) -> u32 {
-    let r1 = if formulae_bytes.is_empty() {
-        None
-    } else {
-        Some(formulae_bytes)
+#[cfg(unix)]
+fn mmap_readonly_any(path: &Path) -> Option<MmapBacking> {
+    use std::os::unix::io::AsRawFd;
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ,
+            MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
     };
-    let r2 = if casks_bytes.is_empty() {
-        None
-    } else {
-        Some(casks_bytes)
-    };
-    load_api_readers_internal(index, r1, r2, prefix)
+    if ptr.is_null() || (ptr as isize) == -1 {
+        return None;
+    }
+    Some(MmapBacking { ptr, len })
 }
 
-/// Streams `formula.json` and `cask.json` directly from disk into the compact byte slab
-/// without ever holding raw 30 MB JSON buffers in Swift or Rust RAM.
+/// Memory-maps `formula.json` and `cask.json` read-only and ingests them in parallel
+/// via the SIMD field-skipping parser directly into the compact byte slab.
 #[no_mangle]
 pub extern "C" fn upkeep_brew_index_load_api_files(
     ptr: *mut BrewSearchIndex,
@@ -1800,22 +1737,42 @@ pub extern "C" fn upkeep_brew_index_load_api_files(
     let c_path = cstr_to_str(casks_path_utf8);
     let prefix = cstr_to_str(prefix_utf8);
 
-    let f_reader = if f_path.is_empty() {
-        None
-    } else {
-        File::open(f_path)
-            .ok()
-            .map(|f| BufReader::with_capacity(64 * 1024, f))
-    };
-    let c_reader = if c_path.is_empty() {
-        None
-    } else {
-        File::open(c_path)
-            .ok()
-            .map(|f| BufReader::with_capacity(64 * 1024, f))
-    };
-
-    load_api_readers_internal(index, f_reader, c_reader, prefix)
+    #[cfg(unix)]
+    {
+        let f_map = if f_path.is_empty() {
+            None
+        } else {
+            mmap_readonly_any(Path::new(f_path))
+        };
+        let c_map = if c_path.is_empty() {
+            None
+        } else {
+            mmap_readonly_any(Path::new(c_path))
+        };
+        let f_slice: &[u8] = match &f_map {
+            Some(m) => unsafe { std::slice::from_raw_parts(m.ptr as *const u8, m.len) },
+            None => &[],
+        };
+        let c_slice: &[u8] = match &c_map {
+            Some(m) => unsafe { std::slice::from_raw_parts(m.ptr as *const u8, m.len) },
+            None => &[],
+        };
+        return load_api_slices_internal(index, f_slice, c_slice, prefix);
+    }
+    #[cfg(not(unix))]
+    {
+        let f_bytes = if f_path.is_empty() {
+            Vec::new()
+        } else {
+            fs::read(f_path).unwrap_or_default()
+        };
+        let c_bytes = if c_path.is_empty() {
+            Vec::new()
+        } else {
+            fs::read(c_path).unwrap_or_default()
+        };
+        load_api_slices_internal(index, &f_bytes, &c_bytes, prefix)
+    }
 }
 
 /// Zero-copy raw byte slice loader for Homebrew `formula.json` and `cask.json`.
@@ -3858,18 +3815,14 @@ fn find_installed_cask_parallel(app_name: &str, app_path: &str, prefix: &str) ->
 /// Parallel Mole-parity inspector for Uninstaller: discovers user & system leftovers,
 /// applies sibling-app & independent-CLI safety guards, computes APFS sizes concurrently
 /// via scoped `getattrlistbulk`, and matches Homebrew Caskroom in parallel.
-#[no_mangle]
-pub extern "C" fn upkeep_inspect_app_uninstall_json(
-    app_name_utf8: *const c_char,
-    bundle_id_utf8: *const c_char,
-    app_path_utf8: *const c_char,
-    brew_prefix_utf8: *const c_char,
-) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let app_name = cstr_to_str(app_name_utf8).trim();
-        let bundle_id = cstr_to_str(bundle_id_utf8).trim();
-        let app_path = cstr_to_str(app_path_utf8);
-        let brew_prefix = cstr_to_str(brew_prefix_utf8);
+fn inspect_app_uninstall_internal(
+    app_name: &str,
+    bundle_id: &str,
+    app_path: &str,
+    brew_prefix: &str,
+) -> UninstallInspectionPayload {
+        let app_name = app_name.trim();
+        let bundle_id = bundle_id.trim();
 
         let home = std::env::var("HOME").unwrap_or_default();
         let home_path = PathBuf::from(&home);
@@ -4411,15 +4364,71 @@ pub extern "C" fn upkeep_inspect_app_uninstall_json(
             records
         };
 
-        let payload = UninstallInspectionPayload {
+        UninstallInspectionPayload {
             leftovers,
             homebrew_cask_token: cask_token,
             has_sibling_app,
             official_uninstaller_vendor,
-        };
+        }
+}
+
+#[no_mangle]
+pub extern "C" fn upkeep_inspect_app_uninstall_json(
+    app_name_utf8: *const c_char,
+    bundle_id_utf8: *const c_char,
+    app_path_utf8: *const c_char,
+    brew_prefix_utf8: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let payload = inspect_app_uninstall_internal(
+            cstr_to_str(app_name_utf8),
+            cstr_to_str(bundle_id_utf8),
+            cstr_to_str(app_path_utf8),
+            cstr_to_str(brew_prefix_utf8),
+        );
         string_to_cstr(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
     });
     result.unwrap_or_else(|_| string_to_cstr("{}".to_string()))
+}
+
+/// Zero-JSON packed binary FFI for Uninstaller app inspection.
+#[no_mangle]
+pub extern "C" fn upkeep_inspect_app_uninstall_bin(
+    app_name_utf8: *const c_char,
+    bundle_id_utf8: *const c_char,
+    app_path_utf8: *const c_char,
+    brew_prefix_utf8: *const c_char,
+) -> UpkeepBinaryBuffer {
+    let result = std::panic::catch_unwind(|| {
+        let payload = inspect_app_uninstall_internal(
+            cstr_to_str(app_name_utf8),
+            cstr_to_str(bundle_id_utf8),
+            cstr_to_str(app_path_utf8),
+            cstr_to_str(brew_prefix_utf8),
+        );
+        let mut out = Vec::with_capacity(64 + payload.leftovers.len() * 144);
+        out.push(if payload.has_sibling_app { 1 } else { 0 });
+        write_bin_opt_str(&mut out, payload.homebrew_cask_token.as_deref());
+        write_bin_opt_str(&mut out, payload.official_uninstaller_vendor.as_deref());
+        out.extend_from_slice(&(payload.leftovers.len() as u32).to_le_bytes());
+        for item in &payload.leftovers {
+            out.extend_from_slice(&item.size_bytes.to_le_bytes());
+            let mut flags = 0u8;
+            if item.is_system {
+                flags |= 1 << 0;
+            }
+            if item.default_selected {
+                flags |= 1 << 1;
+            }
+            out.push(flags);
+            write_bin_str(&mut out, &item.path);
+            write_bin_str(&mut out, &item.display_path);
+            write_bin_str(&mut out, &item.category);
+            write_bin_opt_str(&mut out, item.holdback_reason.as_deref());
+        }
+        UpkeepBinaryBuffer::from_vec(out)
+    });
+    result.unwrap_or_else(|_| UpkeepBinaryBuffer::empty())
 }
 
 // MARK: - Homebrew Cellar & Caskroom Direct Disk Scanner
@@ -4440,6 +4449,25 @@ fn scan_brew_dirs_internal(prefix: &str) -> Vec<BrewPackage> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with('.') {
                 pinned_set.insert(name);
+            }
+        }
+    }
+
+    // Resolve active linked keg versions from var/homebrew/linked symlinks
+    let mut linked_versions: HashMap<String, String> = HashMap::new();
+    let linked_dir = Path::new(base).join("var/homebrew/linked");
+    if let Ok(entries) = fs::read_dir(linked_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if let Ok(target) = fs::read_link(entry.path()) {
+                if let Some(ver) = target.file_name().and_then(|v| v.to_str()) {
+                    if !ver.is_empty() && !ver.starts_with('.') {
+                        linked_versions.insert(name, ver.to_string());
+                    }
+                }
             }
         }
     }
@@ -4468,20 +4496,27 @@ fn scan_brew_dirs_internal(prefix: &str) -> Vec<BrewPackage> {
     let mut packages: Vec<BrewPackage> = worker_pool().install(|| {
         work.into_par_iter()
             .map(|(pkg_dir, name, is_cask)| {
-                let version = fs::read_dir(&pkg_dir)
-                    .ok()
-                    .map(|versions| {
-                        let mut list: Vec<String> = versions
-                            .flatten()
-                            .filter_map(|v| {
-                                let s = v.file_name().to_string_lossy().into_owned();
-                                if s.starts_with('.') { None } else { Some(s) }
-                            })
-                            .collect();
-                        list.sort_unstable_by(|a, b| cmp_versions_natural(a, b));
-                        list.pop().unwrap_or_default()
-                    })
-                    .unwrap_or_default();
+                let version = if !is_cask {
+                    linked_versions.get(&name).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    fs::read_dir(&pkg_dir)
+                        .ok()
+                        .map(|versions| {
+                            let mut list: Vec<String> = versions
+                                .flatten()
+                                .filter_map(|v| {
+                                    let s = v.file_name().to_string_lossy().into_owned();
+                                    if s.starts_with('.') { None } else { Some(s) }
+                                })
+                                .collect();
+                            list.sort_unstable_by(|a, b| cmp_versions_natural(a, b));
+                            list.pop().unwrap_or_default()
+                        })
+                        .unwrap_or_default()
+                });
 
                 let is_pinned = !is_cask && pinned_set.contains(&name);
                 BrewPackage {

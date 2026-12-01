@@ -212,6 +212,24 @@ UpkeepBinaryBuffer upkeep_brew_index_search_cancellable_bin(
     const BrewSearchCancellation *token
 );
 
+/// Zero-JSON packed binary FFI for Cleaner dry-run scan.
+UpkeepBinaryBuffer upkeep_scan_cleaner_bin(void);
+
+/// Zero-JSON packed binary FFI for Uninstaller app inspection.
+UpkeepBinaryBuffer upkeep_inspect_app_uninstall_bin(
+    const char *app_name_utf8,
+    const char *bundle_id_utf8,
+    const char *app_path_utf8,
+    const char *brew_prefix_utf8
+);
+
+/// Persistent APFS directory-size cache backed by passive FSEventStream invalidation.
+uint32_t upkeep_size_cache_load(const char *cache_path_utf8);
+bool upkeep_size_cache_save(const char *cache_path_utf8);
+void upkeep_size_cache_set_fsevents_active(bool active);
+void upkeep_size_cache_invalidate_prefix(const char *path_utf8);
+void upkeep_size_cache_clear(void);
+
 /// Frees a binary buffer returned by upkeep_*_bin functions.
 void upkeep_buffer_free(UpkeepBinaryBuffer buf);
 

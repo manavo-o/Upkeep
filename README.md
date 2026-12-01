@@ -26,12 +26,12 @@ Upkeep starts in the menu bar without opening a window or adding a Dock icon. Th
 
 Homebrew is optional and enables package browsing, package commands, and Homebrew cask removal. Cleaner and Uninstaller’s native removal workflow work with the bundled engine, without installing Mole or Rust separately.
 
-## New in 1.6.3
+## New in 1.6.4
 
-- Homebrew search uses ARM64 NEON bitmask pre-filtering, zero-copy `mmap` catalog caching, and packed binary FFI.
-- Cleaner and Uninstaller sizing skips empty folders with `ATTR_DIR_ENTRYCOUNT`, uses `open`-first APFS walks with wide-tree work-stealing, and accelerates staleness and plist checks.
-- Accessibility permission prompts register `Upkeep.app` directly, and `UpkeepSelfTest` has been replaced with `swift test`.
-- Source builds support optional Profile-Guided Optimization (`UPKEEP_PGO`) for the Rust core.
+- Homebrew HUD and search return immediately (`<5 ms`) from Rust using `var/homebrew/linked` keg resolution and `catalog.bin`, reconciling with Ruby in the background.
+- Added a persistent CRC32-verified APFS directory-size cache paired with a passive `FSEventStream` monitor (`APFSSizeCacheMonitor`) for instant repeat Cleaner and Uninstaller scans.
+- Replaced `serde_json` catalog ingestion with read-only `mmap` + parallel SIMD field-skipping JSON parsing for `formula.json` and `cask.json`.
+- Added parallel `openat` + `getattrlistbulk` + `unlinkat` deletion for Cleaner, zero-JSON binary FFI for Cleaner and Uninstaller, and pre-rasterized 64×64px `CGImage` app icons.
 
 ## What you can do
 

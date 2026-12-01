@@ -17,6 +17,7 @@ enum UpkeepApp {
         let statusMenu = StatusMenuController(coordinator: coordinator)
         statusMenu.install()
         Task { @MainActor in
+            APFSSizeCacheMonitor.shared.start()
             await recovery.finishRestoration()
             CleaningModeManager.shared.refreshPermissionStatus()
             coordinator.trayViewModel.refreshOverview()
@@ -40,5 +41,9 @@ private final class UpkeepApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         coordinator.showMainWindow()
         return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        APFSSizeCacheMonitor.shared.stop()
     }
 }
