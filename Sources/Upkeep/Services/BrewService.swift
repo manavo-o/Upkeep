@@ -213,8 +213,14 @@ public actor BrewService {
 
     private let rustRemoteIndex = UpkeepEngine.RustBrewIndex()
 
+    public static let catalogDidReconcile = Notification.Name("com.local.Upkeep.brewCatalogDidReconcile")
+
     private static let brewEnv: [String: String] = [
         "HOMEBREW_NO_AUTO_UPDATE": "1",
+        "HOMEBREW_NO_ENV_HINTS": "1"
+    ]
+
+    private static let brewMutatingEnv: [String: String] = [
         "HOMEBREW_NO_ENV_HINTS": "1"
     ]
 
@@ -482,7 +488,19 @@ public actor BrewService {
 
     private func applyReconciledCatalog(_ items: [BrewPackageItem], expectedRevision: Int) {
         guard installedCatalogRevision == expectedRevision else { return }
+        let changed = items != catalog
         updateLocalCatalog(items)
+        if changed {
+            let installedCount = items.count
+            let outdatedCount = items.filter(\.isOutdated).count
+            Task { @MainActor in
+                NotificationCenter.default.post(
+                    name: Self.catalogDidReconcile,
+                    object: nil,
+                    userInfo: ["installed": installedCount, "outdated": outdatedCount]
+                )
+            }
+        }
     }
 
     private func invalidateInstalledCatalog() {
@@ -888,12 +906,13 @@ public actor BrewService {
         let operationID = UUID()
         await BrewLogStore.shared.beginLive(command: command, operationID: operationID)
         let result: CLIResult
+        let allowAutoUpdate = arguments.first == "upgrade" || arguments.first == "install"
         do {
             let liveOutput = LiveBrewOutput(operationID: operationID)
             result = try await CLIExecutor.runStreamingBatches(
                 binary: "brew",
                 arguments: arguments,
-                environment: Self.brewEnv,
+                environment: allowAutoUpdate ? Self.brewMutatingEnv : Self.brewEnv,
                 capture: retainOutput ? .full : .tail(maxBytes: BrewLogStore.maxOutputBytes),
                 liveLineLimit: BrewLogStore.maxOutputBytes,
                 onLines: liveOutput.append

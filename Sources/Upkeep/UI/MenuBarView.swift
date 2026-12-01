@@ -173,7 +173,22 @@ public final class TrayViewModel {
     // Caffeinate quick mode option
     public var selectedAwakeMode: KeepAwakeMode = .displayAndSystem
 
-    public init() {}
+    public init() {
+        NotificationCenter.default.addObserver(
+            forName: BrewService.catalogDidReconcile,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let installed = note.userInfo?["installed"] as? Int
+            let outdated = note.userInfo?["outdated"] as? Int
+            Task { @MainActor [weak self] in
+                guard let self, !self.isRefreshingBrew else { return }
+                if let installed { self.brewInstalledCount = installed }
+                if let outdated { self.brewOutdatedCount = outdated }
+                self.brewCatalogRevision += 1
+            }
+        }
+    }
 
     private func recomputeFilteredApps() {
         let q = appQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,7 +252,7 @@ public final class TrayViewModel {
                 self.brewStatusText = nil
                 self.brewErrorText = error.localizedDescription
             }
-            self.refreshOverview()
+            self.refreshOverview(force: true)
             self.isUpgradingBrew = false
         }
     }

@@ -615,7 +615,7 @@ struct HomebrewSettingsPane: View {
             } catch {
                 vm.brewErrorText = error.localizedDescription
             }
-            vm.refreshOverview()
+            vm.refreshOverview(force: true)
             vm.brewActivePackageID = nil
         }
     }
